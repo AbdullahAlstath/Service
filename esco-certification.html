@@ -78,6 +78,12 @@ details summary{cursor:pointer;font-weight:600;min-height:32px}
     <div class="fields" id="fields"></div>
   </section>
 
+  <section class="card" id="cbox" hidden>
+    <h2>Certificate details</h2>
+    <p class="muted" style="margin-top:0">Filled from the report. Change anything before downloading the certificate.</p>
+    <div class="fields" id="cfields"></div>
+  </section>
+
   <section class="card" id="wbox" hidden><ul class="warn" id="warns"></ul></section>
 
   <section class="card" id="dl" hidden>
@@ -472,13 +478,17 @@ var CertEngine = (function () {
     return s;
   }
   function title(s) { return String(s || '').toLowerCase().replace(/\b[a-z]/g, function (c) { return c.toUpperCase(); }); }
+  function certDefaults(A) {
+    var I = A.info, serial = (I.serial.split(/\s*[-–]\s*/).pop() || I.serial).trim();
+    return { 'equipment': I.type, 'manufacturer': (I.manufacturer || '').toUpperCase(), 'model': I.model, 'serial number': serial, 'location': I.room, 'report number': I.report,
+      'date of test:': monthYear(I.certDate), 're-test date:': monthYear(I.dueDate), 'certifier name:': title(I.testedBy) };
+  }
   async function certificate(templateBuf, A, out) {
     var zip = await JSZipRef.loadAsync(templateBuf), xml = await zip.file('word/document.xml').async('string');
     var doc = new DP().parseFromString(xml, 'application/xml'), I = A.info, T = A.tests;
     var tbls = doc.getElementsByTagName('w:tbl');
-    var serial = (I.serial.split(/\s*[-–]\s*/).pop() || I.serial).trim();
-    var kv = { 'equipment': I.type, 'manufacturer': (I.manufacturer || '').toUpperCase(), 'model': I.model, 'serial number': serial, 'location': I.room, 'report number': I.report,
-      'date of test:': monthYear(I.certDate), 're-test date:': monthYear(I.dueDate), 'certifier name:': title(I.testedBy) };
+    var kv = certDefaults(A), ov = A.certFields || {};
+    Object.keys(ov).forEach(function (k) { if (ov[k] != null && kv.hasOwnProperty(k)) kv[k] = ov[k]; });
     var R = function (r) { return r === true ? 'PASS' : r === false ? 'FAIL' : 'N/A'; };
     var U = { m: ' m/s', lux: ' Lux', db: ' dBA', uv: ' μW/cm2' };
     function accTxt(t, u) {
@@ -519,7 +529,7 @@ var CertEngine = (function () {
     zip.file('word/document.xml', new XS().serializeToString(doc));
     return zip.generateAsync({ type: out || 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', compression: 'DEFLATE' });
   }
-  return { analyze: analyze, certificate: certificate, setLibs: setLibs, monthYear: monthYear };
+  return { analyze: analyze, certificate: certificate, certDefaults: certDefaults, setLibs: setLibs, monthYear: monthYear };
 })();
 if (typeof module !== 'undefined') module.exports = CertEngine;
 
@@ -529,12 +539,12 @@ var IN_ARTIFACT=false;
 function b64buf(b){var s=atob(b),u=new Uint8Array(s.length);for(var i=0;i<s.length;i++)u[i]=s.charCodeAt(i);return u.buffer;}
 function $(id){return document.getElementById(id);}
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
-var buf=null,fileName='',A=null,man={site:null,exhaust:null,smoke:{}},fhLight=null,area=null;
+var buf=null,fileName='',A=null,certEdits={},man={site:null,exhaust:null,smoke:{}},fhLight=null,area=null;
 function store(k,v){try{if(v==null)localStorage.removeItem(k);else localStorage.setItem(k,v);}catch(e){}}
 function load(k){try{return localStorage.getItem(k);}catch(e){return null;}}
 var NAMES={inflow:'Inflow velocity',downflow:'Downflow velocity',vel:'Air velocity',pao:'Filter PAO leak',smoke:'Airflow smoke pattern',site:'Site installation / sash alarm',exhaust:'Exhaust alarm',light:'Light intensity (on − off)',noise:'Noise level',uv:'UV light intensity',particle:'Particle count',fv100:'Face velocity 100 % sash',fv50:'Face velocity 50 % sash',fv25:'Face velocity 25 % sash'};
 function pill(r){return r===true?'<span class="pill ok">Pass</span>':r===false?'<span class="pill bad">Fail</span>':'<span class="pill na">N/A</span>';}
-function fileIn(f){if(!f)return;fileName=f.name;$('fname').textContent=f.name;var r=new FileReader();r.onload=function(){buf=r.result;man={site:null,exhaust:null,smoke:{}};fhLight=null;run();};r.readAsArrayBuffer(f);}
+function fileIn(f){if(!f)return;fileName=f.name;$('fname').textContent=f.name;var r=new FileReader();r.onload=function(){buf=r.result;certEdits={};man={site:null,exhaust:null,smoke:{}};fhLight=null;run();};r.readAsArrayBuffer(f);}
 $('file').addEventListener('change',function(e){fileIn(e.target.files[0]);});
 ['dragenter','dragover'].forEach(function(ev){$('drop').addEventListener(ev,function(e){e.preventDefault();$('drop').classList.add('on');});});
 ['dragleave','drop'].forEach(function(ev){$('drop').addEventListener(ev,function(e){e.preventDefault();$('drop').classList.remove('on');});});
@@ -542,7 +552,7 @@ $('drop').addEventListener('drop',function(e){fileIn(e.dataTransfer.files[0]);})
 async function run(){
   $('err').hidden=true;
   try{A=await CertEngine.analyze(buf.slice(0),{area:area,manual:man});}
-  catch(e){A=null;['res','need','wbox','dl'].forEach(function(i){$(i).hidden=true;});$('err').textContent=e.message||String(e);$('err').hidden=false;return;}
+  catch(e){A=null;['res','need','wbox','dl','cbox'].forEach(function(i){$(i).hidden=true;});$('err').textContent=e.message||String(e);$('err').hidden=false;return;}
   if(A.needArea&&!(area>0)){var saved=parseFloat(load('afms-area-'+A.info.model));if(saved>0&&!A.areaGuessed){area=saved;return run();}}
   A.fhLight=fhLight;render();
 }
@@ -576,6 +586,11 @@ function render(){
   hook('mSite',function(v){man.site=v;});hook('mExh',function(v){man.exhaust=v;});
   if(T.smoke)T.smoke.items.forEach(function(x,i){hook('mSm'+i,function(v){if(v==null)delete man.smoke[i];else man.smoke[i]=v;});});
   var il=$('iLux');if(il)il.addEventListener('change',function(){var x=parseFloat(il.value);fhLight=x>0?x:null;A.fhLight=fhLight;});
+  var CF=[['equipment','Equipment'],['manufacturer','Manufacturer'],['model','Model'],['serial number','Serial number'],['location','Location'],['report number','Report number'],['date of test:','Date of test'],['re-test date:','Re-test date'],['certifier name:','Certifier name']];
+  var dv=CertEngine.certDefaults(A);
+  $('cfields').innerHTML=CF.map(function(c,i){var v=certEdits[c[0]]!=null?certEdits[c[0]]:(dv[c[0]]||'');return '<label class="f">'+c[1]+'<input id="cf'+i+'" value="'+esc(v)+'"></label>';}).join('');
+  CF.forEach(function(c,i){$('cf'+i).addEventListener('input',function(e){certEdits[c[0]]=e.target.value;});});
+  $('cbox').hidden=false;
   var w=A.warnings.filter(function(s){return !/choose it below|enter the work-opening/.test(s);});
   $('warns').innerHTML=w.map(function(s){return '<li>'+esc(s)+'</li>';}).join('');$('wbox').hidden=!w.length;
   $('chg').innerHTML=A.changes.map(function(c){return '<tr><td>'+esc(c.where)+'</td><td>'+esc(c.from)+'</td><td>'+esc(c.to)+'</td></tr>';}).join('')||'<tr><td colspan="3" class="muted">Nothing needed changing.</td></tr>';
@@ -588,7 +603,7 @@ async function save(blob,name){
   var u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(u);},4000);
 }
 $('bRep').addEventListener('click',async function(){if(!A)return;var A2=await CertEngine.analyze(buf.slice(0),{area:area,manual:man});save(await A2.build(),base()+' - Final.docx');});
-$('bCert').addEventListener('click',async function(){if(!A)return;A.fhLight=fhLight;var b=await CertEngine.certificate(b64buf(TPL[A.info.type]),A);save(b,'Certificate of Calibration - '+(A.info.report||A.info.type)+'.docx');});
+$('bCert').addEventListener('click',async function(){if(!A)return;A.fhLight=fhLight;A.certFields=certEdits;var b=await CertEngine.certificate(b64buf(TPL[A.info.type]),A);save(b,'Certificate of Calibration - '+(A.info.report||A.info.type)+'.docx');});
 </script>
 </body>
 </html>
