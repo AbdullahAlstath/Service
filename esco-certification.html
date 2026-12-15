@@ -75,6 +75,13 @@ details summary{cursor:pointer;font-weight:600;min-height:32px;color:var(--navy)
 footer{max-width:1040px;margin:0 auto;padding:0 clamp(12px,3vw,24px) 28px;color:var(--mute);font-size:13px;display:flex;gap:8px;align-items:center}
 footer i{width:8px;height:8px;border-radius:50%;background:var(--green);display:inline-block}
 @media (max-width:600px){header{position:static}.ttl span,.hw .esco{display:none}.hw .afms{height:36px}}
+.rc{display:grid;gap:6px;min-width:150px}
+.rc .calc{font-size:12.5px;color:var(--mute);display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.rc select{min-height:40px;border:1px solid var(--line);border-radius:9px;background:#fff;color:var(--ink);font-size:15px;padding:0 8px}
+.rc .ovn{font-size:12.5px;color:var(--warn);font-weight:600}
+tr.ovrow td{background:#fff9ea}
+tr.ovrow select{border-color:#e0b450;outline:1px solid #e0b450}
+.calcv{font-size:14px;font-weight:600;color:var(--warn);background:#fff;border:1px solid #f0d9a4;border-radius:8px;padding:3px 10px}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -122,7 +129,7 @@ footer i{width:8px;height:8px;border-radius:50%;background:var(--green);display:
     <h2><span class="n">2</span>Check the results</h2>
     <dl class="info" id="info"></dl>
     <div class="verdict" id="verdict"></div>
-    <div class="tw" style="margin-top:14px"><table><thead><tr><th>Test</th><th>Calculated</th><th>Acceptance</th><th>Result</th></tr></thead><tbody id="tests"></tbody></table></div>
+    <div class="tw" style="margin-top:14px"><table><thead><tr><th>Test</th><th>Calculated</th><th>Acceptance</th><th>Result <span style="text-transform:none;font-weight:500">(you can change it)</span></th></tr></thead><tbody id="tests"></tbody></table></div>
   </section>
 
   <section class="card" id="need" hidden>
@@ -538,6 +545,19 @@ var CertEngine = (function () {
       T.particle = { val: pavg, max: pv.length ? Math.max.apply(null, pv) : NaN, lim: plim, res: pres2, txt: pv.length ? fSmart(+pavg.toFixed(1)) + ' Count' : '' };
     }
 
+    /* user overrides: keep the calculated result, apply the chosen one */
+    var ovr = opts.override || {}, NM = { inflow: 'Inflow', downflow: 'Downflow', vel: 'Air velocity', pao: 'Filter PAO', smoke: 'Smoke pattern', site: 'Site installation', exhaust: 'Exhaust alarm', light: 'Light intensity', noise: 'Noise', uv: 'UV light', particle: 'Particle count', fv100: 'Face velocity 100%', fv50: 'Face velocity 50%', fv25: 'Face velocity 25%' };
+    var seen = [];
+    Object.keys(T).forEach(function (k) { var t = T[k]; if (!t || seen.indexOf(t) >= 0) return; seen.push(t); t.calc = t.res; });
+    Object.keys(ovr).forEach(function (k) {
+      var t = T[k], v = ovr[k]; if (!t || v == null || t.userSet) return;
+      t.userSet = true; t.res = v; t.overridden = t.calc != null && t.calc !== v; t.entered = t.calc == null;
+      if (k === 'site') setResults('site', v, 0); else if (k === 'exhaust') setResults('site', v, 1); else setResults(k === 'downflow' && type === 'LFC' ? 'vel' : k, v);
+      if (k === 'smoke' && t.overridden) t.items.forEach(function (x) { x.v = v; });
+      if (t.overridden) warn(NM[k] + ': calculated ' + word(t.calc) + ', changed to ' + word(v) + ' by you.');
+    });
+    var calcOverall = Object.keys(T).some(function (k) { return T[k] && T[k].calc === false; }) ? false : Object.keys(T).some(function (k) { var t = T[k]; return t && (t.entered ? t.res : t.calc) == null && k !== 'uv'; }) ? null : (Object.keys(T).some(function (k) { return T[k] && T[k].entered && T[k].res === false; }) ? false : true);
+    W.calcOverall = calcOverall;
     /* overall */
     var evald = Object.keys(T).map(function (k) { return T[k] && T[k].res; });
     var overall = evald.some(function (r) { return r === false; }) ? false : evald.some(function (r) { return r === null || r === undefined; }) ? null : true;
@@ -588,7 +608,7 @@ var CertEngine = (function () {
       });
     } else warn('Summary results table not found.');
 
-    return { info: I, type: type, tests: T, overall: overall, warnings: W.warnings, changes: W.changes, needArea: !!W.needArea, area: W.area, areaGuessed: !!W.areaGuessed, areaFromReport: !!W.areaFromReport, avgQ: W.avgQ,
+    return { info: I, type: type, tests: T, overall: overall, calcOverall: W.calcOverall, warnings: W.warnings, changes: W.changes, needArea: !!W.needArea, area: W.area, areaGuessed: !!W.areaGuessed, areaFromReport: !!W.areaFromReport, avgQ: W.avgQ,
       build: async function () { zip.file('word/document.xml', new XS().serializeToString(doc)); return zip.generateAsync({ type: opts.out || 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', compression: 'DEFLATE' }); } };
   }
 
@@ -817,19 +837,19 @@ var IN_ARTIFACT=false;
 function b64buf(b){var s=atob(b),u=new Uint8Array(s.length);for(var i=0;i<s.length;i++)u[i]=s.charCodeAt(i);return u.buffer;}
 function $(id){return document.getElementById(id);}
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
-var buf=null,fileName='',A=null,certEdits={},man={site:null,exhaust:null,smoke:{}},fhLight=null,area=null;
+var buf=null,fileName='',A=null,certEdits={},ovr={},man={site:null,exhaust:null,smoke:{}},fhLight=null,area=null;
 function store(k,v){try{if(v==null)localStorage.removeItem(k);else localStorage.setItem(k,v);}catch(e){}}
 function load(k){try{return localStorage.getItem(k);}catch(e){return null;}}
 var NAMES={inflow:'Inflow velocity',downflow:'Downflow velocity',vel:'Air velocity',pao:'Filter PAO leak',smoke:'Airflow smoke pattern',site:'Site installation / sash alarm',exhaust:'Exhaust alarm',light:'Light intensity (on − off)',noise:'Noise level',uv:'UV light intensity',particle:'Particle count',fv100:'Face velocity 100 % sash',fv50:'Face velocity 50 % sash',fv25:'Face velocity 25 % sash'};
 function pill(r){return r===true?'<span class="pill ok">Pass</span>':r===false?'<span class="pill bad">Fail</span>':'<span class="pill na">N/A</span>';}
-function fileIn(f){if(!f)return;fileName=f.name;$('fname').textContent=f.name;var r=new FileReader();r.onload=function(){buf=r.result;certEdits={};man={site:null,exhaust:null,smoke:{}};fhLight=null;area=null;run();};r.readAsArrayBuffer(f);}
+function fileIn(f){if(!f)return;fileName=f.name;$('fname').textContent=f.name;var r=new FileReader();r.onload=function(){buf=r.result;certEdits={};ovr={};man={site:null,exhaust:null,smoke:{}};fhLight=null;area=null;run();};r.readAsArrayBuffer(f);}
 $('file').addEventListener('change',function(e){fileIn(e.target.files[0]);});
 ['dragenter','dragover'].forEach(function(ev){$('drop').addEventListener(ev,function(e){e.preventDefault();$('drop').classList.add('on');});});
 ['dragleave','drop'].forEach(function(ev){$('drop').addEventListener(ev,function(e){e.preventDefault();$('drop').classList.remove('on');});});
 $('drop').addEventListener('drop',function(e){fileIn(e.dataTransfer.files[0]);});
 async function run(){
   $('err').hidden=true;
-  try{A=await CertEngine.analyze(buf.slice(0),{area:area,manual:man});}
+  try{A=await CertEngine.analyze(buf.slice(0),{area:area,manual:man,override:ovr});}
   catch(e){A=null;['res','need','wbox','dl','cbox'].forEach(function(i){$(i).hidden=true;});$('err').textContent=e.message||String(e);$('err').hidden=false;return;}
   if(A.needArea&&!(area>0)&&!A.areaFromReport&&!A.areaGuessed){var saved=parseFloat(load('afms-area-'+A.info.model));if(saved>0){area=saved;return run();}}
   A.fhLight=fhLight;render();
@@ -840,7 +860,7 @@ function render(){
   var rows=[['Cabinet',typ],['Model',I.model],['Serial',I.serial],['Report no.',I.report],['Company',I.company],['Room',I.room],['Certification date',I.certDate],['Tested by',I.testedBy]];
   $('info').innerHTML=rows.map(function(r){return '<div><dt>'+r[0]+'</dt><dd>'+esc(r[1]||'—')+'</dd></div>';}).join('');
   var v=$('verdict');v.className='verdict '+(A.overall===true?'ok':A.overall===false?'bad':'na');
-  v.innerHTML=A.overall===true?'<b>Pass</b> Certified':A.overall===false?'<b>Fail</b> Not certified':'<b>Incomplete</b> Fill in the items below to get the verdict';
+  v.innerHTML=(A.overall===true?'<b>Pass</b> Certified':A.overall===false?'<b>Fail</b> Not certified':'<b>Incomplete</b> Choose the missing results to get the verdict')+(A.calcOverall!==A.overall&&Object.keys(A.tests).some(function(k){return A.tests[k]&&A.tests[k].overridden;})?'<span class="calcv">Calculated from the readings: '+(A.calcOverall===true?'Pass':A.calcOverall===false?'Fail':'incomplete')+'</span>':'');
   var h='';
   Object.keys(T).forEach(function(k){if(k==='downflow'&&I.type==='LFC')return;var t=T[k];if(!t)return;var val=t.txt||'';
     if(k==='pao')val=t.filters.filter(function(f){return!f.na;}).map(function(f){return esc(f.name)+': '+esc(f.penS)+(f.res===false?' ✗':'');}).join('<br>')+(t.conc.length?'<br><span class="muted">PAO '+t.conc.map(function(c){return c.v;}).join(' / ')+' µg/l</span>':'');
@@ -848,14 +868,15 @@ function render(){
     else if(k==='light'&&isFinite(t.on))val=esc(t.txt)+'<br><span class="muted">on '+Math.round(t.on)+(isFinite(t.off)?' · off '+Math.round(t.off):'')+'</span>';
     else if(k==='particle'&&isFinite(t.max))val=esc(t.txt)+'<br><span class="muted">highest '+t.max+'</span>';
     else val=esc(val)+(t.det?'<br><span class="muted">'+esc(t.det)+'</span>':'')+(isFinite(t.min)&&t.n?'<br><span class="muted">'+t.n+' readings · '+t.min+'–'+t.max+'</span>':'');
-    h+='<tr><td>'+NAMES[k]+(t.manual?' <span class="muted">(entered here)</span>':'')+'</td><td>'+(val||'—')+'</td><td>'+esc(t.accText||(k==='particle'?'≤ '+t.lim+' particles':'')||'—')+'</td><td>'+pill(t.res)+'</td></tr>';});
+    var cur=ovr[k]===true?'1':ovr[k]===false?'0':'';
+    var rc='<div class="rc"><span class="calc">Calculated '+(t.calc==null&&(k==='site'||k==='exhaust')?'<span class="pill na">Not entered</span>':pill(t.calc))+'</span><select data-k="'+k+'" aria-label="Result for '+NAMES[k]+'"><option value=""'+(cur===''?' selected':'')+'>Use calculated</option><option value="1"'+(cur==='1'?' selected':'')+'>Pass</option><option value="0"'+(cur==='0'?' selected':'')+'>Fail</option></select>'+(t.entered&&t.res!=null?'<span class="muted" style="font-size:12.5px">Entered by you</span>':'')+(t.overridden?'<span class="ovn">You set '+(t.res?'Pass':'Fail')+'. The readings give '+(t.calc===true?'Pass':t.calc===false?'Fail':'no result')+'.</span>':'')+'</div>';
+    h+='<tr'+(t.overridden?' class="ovrow"':'')+'><td>'+NAMES[k]+(t.manual?' <span class="muted">(entered here)</span>':'')+'</td><td>'+(val||'—')+'</td><td>'+esc(t.accText||(k==='particle'?'≤ '+t.lim+' particles':'')||'—')+'</td><td>'+rc+'</td></tr>';});
   $('tests').innerHTML=h;
+  [].forEach.call(document.querySelectorAll('#tests select'),function(sl){sl.addEventListener('change',function(){var k=sl.getAttribute('data-k');if(sl.value==='')delete ovr[k];else ovr[k]=sl.value==='1';run();});});
   var f='';
   if(A.needArea){var note=area>0?'Inflow = average DIM volume ÷ 1000 ÷ area. Saved for this model.':A.areaFromReport?'Read from the inflow formula in the report. Change it only if the report is wrong.':A.areaGuessed?'Worked out from the inflow velocity already in the report. Correct it if needed.':'Inflow = average DIM volume ÷ 1000 ÷ area. Saved for this model.';
     f+='<label class="f">Work-opening area for '+esc(I.model||'this model')+' (m²)<input id="iArea" type="number" step="0.0001" min="0" inputmode="decimal" value="'+(area>0?area:(A.area?+A.area.toFixed(4):''))+'"><span>'+note+'</span></label>';}
   function sel(id,lab,cur){return '<label class="f">'+esc(lab)+'<select id="'+id+'"><option value="">Choose…</option><option value="1"'+(cur===true?' selected':'')+'>Pass</option><option value="0"'+(cur===false?' selected':'')+'>Fail</option></select></label>';}
-  if(T.site&&(T.site.res==null||T.site.manual))f+=sel('mSite','Site installation / sash alarm',man.site);
-  if(T.exhaust&&(T.exhaust.res==null||T.exhaust.manual))f+=sel('mExh','Exhaust alarm',man.exhaust);
   if(T.smoke)T.smoke.items.forEach(function(x,i){if(x.v==null||man.smoke[i]!=null)f+=sel('mSm'+i,'Smoke: '+x.name,man.smoke[i]);});
   if(I.type==='FH')f+='<label class="f">Light intensity for the certificate (lux)<input id="iLux" type="number" min="0" inputmode="numeric" value="'+(fhLight||'')+'"><span>Not part of the fume hood report. Leave empty for N/A.</span></label>';
   $('fields').innerHTML=f;$('need').hidden=!f;
@@ -869,7 +890,7 @@ function render(){
   $('cfields').innerHTML=CF.map(function(c,i){var v=certEdits[c[0]]!=null?certEdits[c[0]]:(dv[c[0]]||'');return '<label class="f">'+c[1]+'<input id="cf'+i+'" value="'+esc(v)+'"></label>';}).join('');
   CF.forEach(function(c,i){$('cf'+i).addEventListener('input',function(e){certEdits[c[0]]=e.target.value;});});
   $('cbox').hidden=false;
-  var w=A.warnings.filter(function(s){return !/choose it below|enter the work-opening/.test(s);});
+  var w=A.warnings.filter(function(s){return !/choose it below|enter the work-opening|by you\./.test(s);});
   $('warns').innerHTML=w.map(function(s){return '<li>'+esc(s)+'</li>';}).join('');$('wbox').hidden=!w.length;
   $('chg').innerHTML=A.changes.map(function(c){return '<tr><td>'+esc(c.where)+'</td><td>'+esc(c.from)+'</td><td>'+esc(c.to)+'</td></tr>';}).join('')||'<tr><td colspan="3" class="muted">Nothing needed changing.</td></tr>';
   $('chgSum').textContent='What was filled in ('+A.changes.length+')';
@@ -880,7 +901,7 @@ async function save(blob,name){
   if(IN_ARTIFACT&&window.claude&&claude.use){try{var d=await claude.use('downloads');await d.save({filename:name,data:blob});return;}catch(e){}}
   var u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(u);},4000);
 }
-async function repBlob(){var A2=await CertEngine.analyze(buf.slice(0),{area:area,manual:man});return A2.build();}
+async function repBlob(){var A2=await CertEngine.analyze(buf.slice(0),{area:area,manual:man,override:ovr});return A2.build();}
 async function certBlob(){A.fhLight=fhLight;A.certFields=certEdits;return CertEngine.certificate(b64buf(TPL[A.info.type]),A);}
 function certName(){return 'Certificate of Calibration - '+(certEdits['report number']||A.info.report||A.info.type);}
 async function busy(btn,fn){var bs=document.querySelectorAll('#dl button');bs.forEach(function(b){b.disabled=true;});$('busy').hidden=!btn.classList.contains('pdf');
