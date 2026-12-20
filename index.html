@@ -11833,14 +11833,38 @@ function afmsParseReport(lines){
     var x = all.match(re); return x ? x[1].replace(/\n+/g,' ').trim() : '';
   }
 
-  R.wo = m(/Work\s*Order\s*No\.?\s*[:：]?\s*(WO[-\s]?\d{4,})/i) || m(/\b(WO[-\s]?\d{6,})/i);
-  if (R.wo) R.wo = R.wo.replace(/\s/g,'').replace(/^WO(\d)/i,'WO-$1').toUpperCase();
+  R.wo = m(/Work\s*Order\s*No\.*\s*[:：.]?\s*(W[O0Q][-\s]?\d{4,})/i) || m(/\b(W[O0Q][-\s]?\d{6,})/i);
+  if (R.wo) R.wo = R.wo.replace(/\s/g,'').replace(/^W[O0Q]-?/i,'WO-').toUpperCase();
 
   var STOP = '(?=\\s+(?:Contact|Location|Account\\s*Name|Phone|E-?mail|www\\.|DATE\\s*&)\\b|\\n|$)';
   R.account  = m(new RegExp('Account\\s*Name\\s*[:：]?\\s*(.+?)' + STOP, 'i'), all);
   R.contact  = m(/Contact\s*[:：]\s*([A-Za-z][A-Za-z'’ .\-]*[A-Za-z.])/i, all);
   R.mobile   = m(/Contact\s*Mobile\s*[:：]?\s*(\+?[\d][\d\s-]{7,}\d)/i).replace(/\s/g,'');
   R.location = m(new RegExp('Location\\s*[:：]\\s*(.+?)' + STOP, 'i'), all);
+  // OCR of the Arabic address column comes out as short lowercase junk that runs
+  // onto the end of these values: keep only the name-like words before it.
+  function nameOnly(v){
+    var w = v.split(' '), out = [];
+    for (var i=0;i<w.length;i++){
+      var t = w[i];
+      if (/^[A-Z0-9(&'"-]/.test(t) || /^(of|and|the|for|al|el|de|bin|ibn|-)$/i.test(t) || /^-[A-Z]/.test(t)) out.push(t); else break;
+    }
+    while (out.length > 1 && out[out.length-1].length <= 3 && !/^(al|el|de|co|llc)$/i.test(out[out.length-1].replace(/\W/g,''))) out.pop();
+    return out.join(' ').replace(/[\s,;:.\-]+$/,'');
+  }
+  R.account = nameOnly(R.account); R.location = nameOnly(R.location.replace(/^A[!|1l]-/,'Al-'));
+  // OCR sometimes loses the small bold labels: find the phone by its shape, and the
+  // contact as the name-only line just above it.
+  if (!R.mobile){ var mm = flat.match(/(\+966[\s-]?5(?:[\s-]?\d){8}|\b05\d{8}\b)/); if (mm) R.mobile = mm[1].replace(/[\s-]/g,''); }
+  if (!R.contact && R.mobile){
+    for (var ci=1; ci<lines.length; ci++){
+      if (lines[ci].replace(/\s/g,'').indexOf(R.mobile) >= 0){
+        var cand = lines[ci-1].replace(/^[^A-Za-z]+/,'').replace(/^Contact\s*[:：]?\s*/i,'');
+        if (/^[A-Z][A-Za-z'’.\-]*(\s+[A-Z][A-Za-z'’.\-]*){0,3}$/.test(cand) && !/Account|Location|Name/i.test(cand)) R.contact = cand;
+        break;
+      }
+    }
+  }
   var reg = flat.match(/\b(Western|Central|Eastern|Northern|Southern)\s*,?\s*\d{5}/i);
   R.region = reg ? reg[1] : '';
 
@@ -11929,6 +11953,20 @@ function afmsParseReport(lines){
   }
   return R;
 }
+/* Clean a screenshot for OCR: grey → black/white (drops the tinted table-cell
+   backgrounds), then erase long straight runs (table rules) that break the
+   text-line detection. Works on RGBA pixel data in place. */
+function afmsPrepPixels(d, W, H, thr){
+  thr = thr || 165;
+  var n = W*H, ink = new Uint8Array(n), i, x, y;
+  for (i=0;i<n;i++){ var p=i*4; ink[i] = (0.299*d[p]+0.587*d[p+1]+0.114*d[p+2]) < thr ? 1 : 0; }
+  var L = Math.max(40, Math.round(W*0.055)), kill = new Uint8Array(n), s;
+  for (y=0;y<H;y++){ s=-1; for (x=0;x<=W;x++){ var on = x<W && ink[y*W+x];
+      if (on && s<0) s=x; else if (!on && s>=0){ if (x-s>=L) for (var k=s;k<x;k++) kill[y*W+k]=1; s=-1; } } }
+  for (x=0;x<W;x++){ s=-1; for (y=0;y<=H;y++){ var on2 = y<H && ink[y*W+x];
+      if (on2 && s<0) s=y; else if (!on2 && s>=0){ if (y-s>=L) for (var k2=s;k2<y;k2++) kill[k2*W+x]=1; s=-1; } } }
+  for (i=0;i<n;i++){ var v = (ink[i] && !kill[i]) ? 0 : 255, q=i*4; d[q]=d[q+1]=d[q+2]=v; d[q+3]=255; }
+}
 /* ── UI: an "Import service report" button beside every checklist's
    "Import my details" button (every device, every PPM / installation form),
    plus one on the Fillable Empty Service Report. Reads a PDF directly, or a
@@ -11995,27 +12033,47 @@ function afmsParseReport(lines){
       s.onerror=function(){tessP=null;rej(new Error('Could not load the text reader (check internet)'));}; document.head.appendChild(s); });
     return tessP;
   }
+  // Scale every screenshot to about the same text size (phone screenshots have tiny print)
   function imgToCanvas(file){
     return new Promise(function(res,rej){ var url=URL.createObjectURL(file), im=new Image();
-      im.onload=function(){ // upscale small screenshots so small print reads well
-        var sc=Math.max(1,Math.min(3,1800/Math.max(im.width,1))); var c=document.createElement('canvas');
+      im.onload=function(){
+        var sc=Math.max(1,Math.min(4,2200/Math.max(im.width,1))); var c=document.createElement('canvas');
         c.width=Math.round(im.width*sc); c.height=Math.round(im.height*sc);
-        var g=c.getContext('2d'); g.fillStyle='#fff'; g.fillRect(0,0,c.width,c.height); g.drawImage(im,0,0,c.width,c.height);
+        var g=c.getContext('2d'); g.imageSmoothingQuality='high'; g.fillStyle='#fff'; g.fillRect(0,0,c.width,c.height); g.drawImage(im,0,0,c.width,c.height);
         URL.revokeObjectURL(url); res(c); };
       im.onerror=function(){URL.revokeObjectURL(url);rej(new Error('Could not open that image'));}; im.src=url; });
   }
-  async function imageLines(file, onProg){
-    await loadTess(); var c=await imgToCanvas(file);
-    var r=await Tesseract.recognize(c,'eng',{logger:function(m){ if(m.status==='recognizing text'&&onProg) onProg(m.progress); }});
-    return (r.data.text||'').split('\n');
+  var worker=null, progCb=null;
+  async function getWorker(){
+    await loadTess();
+    if(!worker) worker=await Tesseract.createWorker('eng',1,{logger:function(m){ if(m.status==='recognizing text'&&progCb) progCb(m.progress); }});
+    return worker;
+  }
+  var KEYS=['wo','sn','account','model'];
+  async function imageReport(file, onStatus, onProg){
+    var w=await getWorker(), c=await imgToCanvas(file);
+    // pass 1: cleaned black/white copy (reads the shaded table cells)
+    var c2=document.createElement('canvas'); c2.width=c.width; c2.height=c.height;
+    var g2=c2.getContext('2d'); g2.drawImage(c,0,0); var id=g2.getImageData(0,0,c2.width,c2.height);
+    afmsPrepPixels(id.data,id.width,id.height); g2.putImageData(id,0,0);
+    progCb=function(p){ onProg(p*0.5); };
+    var R=afmsParseReport(((await w.recognize(c2)).data.text||'').split('\n'));
+    // pass 2 (only if something important is missing): the plain upscaled image
+    if(KEYS.some(function(k){return !R[k];})){
+      onStatus('Reading screenshot… (second pass)'); progCb=function(p){ onProg(0.5+p*0.5); };
+      var R2=afmsParseReport(((await w.recognize(c)).data.text||'').split('\n'));
+      for(var k in R2){ var v=R[k]; if(!v||(Array.isArray(v)&&!v.length)) R[k]=R2[k]; }
+    }
+    progCb=null; onProg(1);
+    return R;
   }
   async function readFile(file, onStatus, onProg){
     var isPdf=/pdf/i.test(file.type)||/\.pdf$/i.test(file.name);
     if(isPdf){ onStatus('Reading PDF…'); var lines=await pdfLines(await file.arrayBuffer());
-      if(lines.join('').replace(/\s/g,'').length>40) return lines;
+      if(lines.join('').replace(/\s/g,'').length>40) return afmsParseReport(lines);
       throw new Error('This PDF has no text layer — upload a screenshot of it instead'); }
     if(/^image\//i.test(file.type)||/\.(png|jpe?g|webp|heic|bmp|gif)$/i.test(file.name)){
-      onStatus('Reading screenshot… (first time takes a few seconds)'); return imageLines(file,onProg); }
+      onStatus('Reading screenshot… (first time takes a few seconds)'); return imageReport(file,onStatus,onProg); }
     throw new Error('Use a PDF or an image (screenshot / photo)');
   }
 
@@ -12138,18 +12196,22 @@ function afmsParseReport(lines){
   async function handle(file){
     if(!ctx) return;
     try{
-      var lines=await readFile(file,status,prog);
-      var R=afmsParseReport(lines);
-      if(!R.wo && !R.sn && !R.account) throw new Error('Couldn\u2019t find AFMS report details in that file — try a clearer screenshot or the PDF');
+      var R=await readFile(file,status,prog);
+      if(!R.wo && !R.sn && !R.account) throw new Error('Couldn\u2019t read the report details. Zoom in so the report fills the screen and screenshot again, or use the PDF');
       previewView(R);
     }catch(err){ pickView('⚠ '+err.message); }
   }
   function previewView(R){
+    var mism='';
+    if(ctx.device && R.model){ var a=ctx.device.toLowerCase().replace(/[^a-z0-9]/g,''), m=R.model.toLowerCase().replace(/[^a-z0-9]/g,'');
+      var a2=a.replace(/i$/,''), m2=m.replace(/[i0l1]$/,'');   // OCR often reads the trailing "i" (CL-1200i) as 0 / 1 / l
+      if(a && m && a.indexOf(m)<0 && m.indexOf(a)<0){
+        if(m.indexOf(a2)>=0 || a.indexOf(m2)>=0) R.model=ctx.device;   // same machine, misread letter → use the proper name
+        else mism='<div class="ri-warn">This report is for <b>'+esc(R.model)+'</b>, but this checklist is for <b>'+esc(ctx.device)+'</b>. Check you picked the right report.</div>';
+      } }
     var plan=ctx.type==='srv'?planSrv(R):planChecklist(ctx.container,R);
     var b=M.querySelector('.ri-body'), f=M.querySelector('.ri-foot'), h='';
-    h+='<div class="ri-sum">'+esc([R.wo,R.model,R.sn?('SN '+R.sn):'',R.account].filter(Boolean).join(' · '))+'</div>';
-    if(ctx.device && R.model){ var a=ctx.device.toLowerCase().replace(/[^a-z0-9]/g,''), m=R.model.toLowerCase().replace(/[^a-z0-9]/g,'');
-      if(a && m && a.indexOf(m)<0 && m.indexOf(a)<0) h+='<div class="ri-warn">This report is for <b>'+esc(R.model)+'</b>, but this checklist is for <b>'+esc(ctx.device)+'</b>. Check you picked the right report.</div>'; }
+    h+='<div class="ri-sum">'+esc([R.wo,R.model,R.sn?('SN '+R.sn):'',R.account].filter(Boolean).join(' · '))+'</div>'+mism;
     if(!plan.length){ h+='<div class="ri-status">None of this form\u2019s fields match the report.</div>'; }
     else{
       h+='<table>'; plan.forEach(function(p,i){ var dv=p.isDate?ymdToDmy(p.value):p.value;
