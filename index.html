@@ -11816,5 +11816,404 @@ async function qualGenerate(id){
 
 function qualSeg(dev,which,btn){var pan=document.getElementById(dev+'PanelQual');if(!pan)return;var bs=pan.querySelectorAll('[data-q]');for(var i=0;i<bs.length;i++){bs[i].classList.toggle('active', btn?(bs[i]===btn):(bs[i].getAttribute('data-q')===which));}qualInit(dev+'_'+which, dev+'QualHost');}
 </script>
+<script id="reportImport">
+/* Import service report — fills checklist fields on every device (and the Fillable Service Report) from an AFMS service report PDF or screenshot. Self-contained & removable. */
+/* AFMS service report → structured data. Works on text from a PDF (pdf.js)
+   or from OCR of a screenshot (Tesseract). Input: array of text lines. */
+function afmsParseReport(lines){
+  lines = lines.map(function(l){ return String(l||'').replace(/[\u200e\u200f]/g,'').replace(/[|—–]/g,' ').replace(/^[‘'`’_\s]+/,'').replace(/\s+/g,' ').trim(); }).filter(Boolean);
+  var all = lines.join('\n');
+  var flat = lines.join(' ');
+  var R = {};
+  function m(re, s){ var x = (s||flat).match(re); return x ? x[1].trim() : ''; }
+  function lineWith(re){ for(var i=0;i<lines.length;i++){ if(re.test(lines[i])) return lines[i]; } return ''; }
+  // text between two section headings (headings matched case-insensitively)
+  function between(a, b){
+    var re = new RegExp(a + '([\\s\\S]*?)(?:' + b + ')', 'i');
+    var x = all.match(re); return x ? x[1].replace(/\n+/g,' ').trim() : '';
+  }
+
+  R.wo = m(/Work\s*Order\s*No\.?\s*[:：]?\s*(WO[-\s]?\d{4,})/i) || m(/\b(WO[-\s]?\d{6,})/i);
+  if (R.wo) R.wo = R.wo.replace(/\s/g,'').replace(/^WO(\d)/i,'WO-$1').toUpperCase();
+
+  var STOP = '(?=\\s+(?:Contact|Location|Account\\s*Name|Phone|E-?mail|www\\.|DATE\\s*&)\\b|\\n|$)';
+  R.account  = m(new RegExp('Account\\s*Name\\s*[:：]?\\s*(.+?)' + STOP, 'i'), all);
+  R.contact  = m(/Contact\s*[:：]\s*([A-Za-z][A-Za-z'’ .\-]*[A-Za-z.])/i, all);
+  R.mobile   = m(/Contact\s*Mobile\s*[:：]?\s*(\+?[\d][\d\s-]{7,}\d)/i).replace(/\s/g,'');
+  R.location = m(new RegExp('Location\\s*[:：]\\s*(.+?)' + STOP, 'i'), all);
+  var reg = flat.match(/\b(Western|Central|Eastern|Northern|Southern)\s*,?\s*\d{5}/i);
+  R.region = reg ? reg[1] : '';
+
+  var idLine = lineWith(/AFCO\s*ID/i) || flat;
+  R.afco = m(/AFCO\s*ID\s*[:：]?\s*([A-Z0-9-]+)/i, idLine);
+  R.sn   = m(/AFCO\s*ID\s*[:：]?\s*[A-Z0-9-]+\s+S\/?N\s*[:：.]?\s*([A-Z0-9-]{3,})/i) || m(/\bS\/?N\s*[:：.]?\s*([A-Z0-9-]{3,})/i, idLine) || m(/\bS\/?N\s*[:：.]?\s*([A-Z0-9-]{3,})/i);
+  R.orderType = m(/Order\s*Type\s*[:：]?\s*(.+?)(?=\n|$)/i, all);
+  var modelLine = lineWith(/\bModel\b/i);
+  R.model = m(/\bModel\s*[:：]?\s*(.+?)(?=\s+Status\b|\n|$)/i, modelLine || all);
+  R.model = R.model.replace(/[\s,;:._]+$/,'');
+  R.purpose = m(/Purpose\s*of\s*Visit\s*[:：]?\s*(.+?)(?=\n|$)/i, all).replace(/^[\s_:]+/,'');
+
+  R.problem  = between('PROBLEM\\s*DESCRIPTION', 'WORK\\s*PERFORMED');
+  R.work     = between('WORK\\s*PERFORMED', 'WORK\\s*ORDER\\s*CLOSURE|COMMENTS\\s*AND\\s*RECOMMENDATIONS|PARTS\\s*USED');
+  R.comments = between('COMMENTS\\s*AND\\s*RECOMMENDATIONS', 'PARTS\\s*USED|WORK\\s*TIME');
+
+  // OCR often drops the white-on-colour section headings. Fall back to position:
+  // the lines after "Purpose of Visit" and before the parts / work-time tables.
+  if (!R.problem && !R.work){
+    var i0 = -1, i1 = lines.length;
+    for (var i=0;i<lines.length;i++){
+      if (i0 < 0 && /Purpose\s*of\s*Visit/i.test(lines[i])) i0 = i;
+      else if (i0 >= 0 && /Part\s*Number|Start\s*Date|WORK\s*TIME/i.test(lines[i])){ i1 = i; break; }
+    }
+    if (i0 >= 0){
+      var blk = lines.slice(i0+1, i1);
+      if (blk.length) R.problem = blk[0];
+      if (blk.length > 2){ R.comments = blk[blk.length-1]; R.work = blk.slice(1, -1).join(' '); }
+      else if (blk.length > 1) R.work = blk.slice(1).join(' ');
+    }
+  }
+  // parts table: rows between the header ("... Qty") and WORK TIME DETAILS
+  var pt = between('PARTS\\s*USED', 'WORK\\s*TIME\\s*DETAILS');
+  pt = pt.replace(/Part\s*Number\s*Part\s*Description\s*Part\s*Serial\s*Number\s*Qty/i,'').trim();
+  R.parts = pt;
+  R.status = m(/\bStatus\s*[:：]?\s*([A-Z][A-Za-z]*)\b/);
+  // part rows: "<number> <description> [serial] <qty>"
+  R.partRows = [];
+  var inParts = false;
+  lines.forEach(function(l){
+    if (/Part\s*Number/i.test(l)){ inParts = true; return; }
+    if (/WORK\s*TIME|Start\s*Date/i.test(l)){ inParts = false; return; }
+    if (!inParts) return;
+    var pr = l.match(/^([A-Z0-9][A-Z0-9.\-]{4,})\s+(.+?)\s+(\d{1,3})$/i);
+    if (pr) R.partRows.push([pr[1], pr[2].replace(/^[‘'`’]+/,''), '', pr[3]]);
+  });
+  // time rows: "<name> <date> <time> <date> <time> <hours> Service Labor|Travel"
+  R.timeRows = [];
+  var tre = /([A-Za-z][A-Za-z .'\-]+?)\s+(\d{4}-\d{1,2}-\d{1,2})\s*(\d{1,2}:\d{2}\s*[AP]M)\s+(\d{4}-\d{1,2}-\d{1,2})\s*(\d{1,2}:\d{2}\s*[AP]M)\s+([\d.]+)\s*Service\s*(Labor|Travel)/ig, tm;
+  while ((tm = tre.exec(all))) R.timeRows.push([tm[1].trim(), tm[2]+' '+tm[3].toUpperCase(), tm[4]+' '+tm[5].toUpperCase(), tm[6], 'Service', tm[7]]);
+
+  // PM interval, e.g. "12 month PM", "6 months PPM"
+  var iv = (R.problem + ' ' + R.work + ' ' + R.orderType).match(/(\d{1,2})\s*-?\s*months?\b/i);
+  R.interval = iv ? parseInt(iv[1],10) : 0;
+
+  // software / RP version from work performed, e.g. "SW 4.6 / RP 9.2", "Software version: 1.2.3"
+  var sw = R.work.match(/\b(?:SW|S\/W|Software)(?:\s*(?:version|ver\.?|v))?\s*[:：]?\s*v?([0-9][\w.\-]*)/i);
+  var rp = R.work.match(/\bRP\s*[:：]?\s*v?([0-9][\w.\-]*)/i);
+  R.sw = sw ? sw[1] + (rp ? ' / RP ' + rp[1] : '') : (rp ? 'RP ' + rp[1] : '');
+
+  // service date: first labor start date; fallback to report DATE & TIME
+  var lab = all.match(/WORK\s*TIME\s*DETAILS[\s\S]*?(\d{4})-(\d{1,2})-(\d{1,2})/i);
+  if (lab) R.date = lab[1] + '-' + ('0'+lab[2]).slice(-2) + '-' + ('0'+lab[3]).slice(-2);
+  else {
+    var d = flat.match(/DATE\s*&?\s*TIME\s*[:：]?\s*(\d{1,2})\/(\d{1,2})\/(\d{4})/i);
+    R.date = d ? d[3] + '-' + ('0'+d[2]).slice(-2) + '-' + ('0'+d[1]).slice(-2) : '';
+  }
+  // labor start/end times + hours
+  var lr = all.match(/(\d{4}-\d{1,2}-\d{1,2})\s+(\d{1,2}:\d{2}\s*[AP]M)\s+(\d{4}-\d{1,2}-\d{1,2})\s+(\d{1,2}:\d{2}\s*[AP]M)\s+([\d.]+)\s*Service\s*Labor/i);
+  if (lr){ R.start = lr[2].toUpperCase(); R.end = lr[4].toUpperCase(); R.hours = lr[5]; }
+
+  R.engineer = m(/FSE\s*Name\s*[:：]?\s*([A-Za-z][A-Za-z .'\-]*?)(?=\s*$|\n|\s{2}|\s+This\b)/i, all);
+  if (!R.engineer && lr){ var nm = all.match(/([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\s+\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}/); if(nm) R.engineer = nm[1]; }
+  // Contact name: the address column can run into it, and the sign-off line runs
+  // into the approver's name, so keep the words the two places have in common.
+  var signRaw = m(/Customer\s*Name\s*[:：]?\s*(.+?)(?=\s+FSE\s*Name|\n|$)/i, all);
+  if (R.contact && signRaw){
+    var a = R.contact.split(' '), b = signRaw.split(' '), k = 0;
+    while (k < a.length && k < b.length && a[k].toLowerCase() === b[k].toLowerCase()) k++;
+    if (k) R.contact = a.slice(0, k).join(' ');
+  }
+
+  if (R.date && R.interval){
+    var p = R.date.split('-').map(Number); var dt = new Date(p[0], p[1]-1 + R.interval, p[2]);
+    R.next = dt.getFullYear() + '-' + ('0'+(dt.getMonth()+1)).slice(-2) + '-' + ('0'+dt.getDate()).slice(-2);
+  }
+  return R;
+}
+/* ── UI: an "Import service report" button beside every checklist's
+   "Import my details" button (every device, every PPM / installation form),
+   plus one on the Fillable Empty Service Report. Reads a PDF directly, or a
+   screenshot/photo with OCR (Tesseract.js, loaded only when first needed). */
+(function(){
+  'use strict';
+  var css=
+    '.ppm-report-btn{margin-left:8px}'+
+    '#rptImpModal{position:fixed;inset:0;z-index:10050;background:rgba(8,14,24,.55);display:none;align-items:flex-start;justify-content:center;padding:4vh 12px;overflow:auto;'+
+    'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}'+
+    '#rptImpModal.open{display:flex}'+
+    '#rptImpModal .ri-card{background:var(--bg2,#fff);color:var(--t1,#0f172a);width:min(620px,100%);border-radius:16px;box-shadow:0 24px 60px rgba(0,0,0,.35);overflow:hidden}'+
+    '#rptImpModal .ri-head{display:flex;align-items:center;justify-content:space-between;padding:16px 18px;border-bottom:1px solid var(--b1,#e2e8f0)}'+
+    '#rptImpModal .ri-title{font-size:16px;font-weight:800}'+
+    '#rptImpModal .ri-x{background:none;border:none;font-size:20px;cursor:pointer;color:inherit;opacity:.6}'+
+    '#rptImpModal .ri-body{padding:16px 18px}'+
+    '#rptImpModal .ri-drop{border:2px dashed var(--b3,#cbd5e1);border-radius:12px;padding:26px 14px;text-align:center;cursor:pointer;transition:border-color .15s,background .15s}'+
+    '#rptImpModal .ri-drop:hover,#rptImpModal .ri-drop.over{border-color:var(--blue,#2563eb);background:rgba(37,99,235,.06)}'+
+    '#rptImpModal .ri-drop b{display:block;font-size:14.5px;margin-bottom:4px}'+
+    '#rptImpModal .ri-drop span{font-size:12.5px;opacity:.7}'+
+    '#rptImpModal .ri-status{margin-top:12px;font-size:13px;opacity:.85;min-height:18px}'+
+    '#rptImpModal .ri-bar{height:4px;border-radius:4px;background:var(--b1,#e2e8f0);overflow:hidden;margin-top:6px;display:none}'+
+    '#rptImpModal .ri-bar i{display:block;height:100%;width:0;background:var(--blue,#2563eb);transition:width .2s}'+
+    '#rptImpModal .ri-sum{font-size:12.5px;opacity:.75;margin:2px 0 10px}'+
+    '#rptImpModal table{width:100%;border-collapse:collapse;font-size:13px}'+
+    '#rptImpModal td{padding:5px 4px;border-bottom:1px solid var(--b1,#eef2f7);vertical-align:middle}'+
+    '#rptImpModal td.ri-l{width:38%;font-weight:600;opacity:.85}'+
+    '#rptImpModal td.ri-c{width:26px}'+
+    '#rptImpModal td input[type=text]{width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid var(--b1,#dbe3ee);border-radius:7px;background:var(--bg3,#f8fafc);color:inherit;font-size:13px}'+
+    '#rptImpModal .ri-foot{display:flex;gap:8px;justify-content:flex-end;padding:12px 18px;border-top:1px solid var(--b1,#e2e8f0)}'+
+    '#rptImpModal .ri-btn{border:1px solid var(--b1,#dbe3ee);background:none;color:inherit;border-radius:9px;padding:9px 15px;font-size:13.5px;font-weight:700;cursor:pointer}'+
+    '#rptImpModal .ri-btn.pri{background:var(--blue,#2563eb);border-color:var(--blue,#2563eb);color:#fff}'+
+    '#rptImpModal .ri-warn{background:#fff7e6;color:#8a5300;border:1px solid #f3d9a4;border-radius:9px;padding:8px 11px;font-size:12.5px;margin-bottom:10px}'+
+    'html.night #rptImpModal .ri-card{background:#0f1c2e;color:#dbe7f5}'+
+    'html.night #rptImpModal td input[type=text]{background:#0a1428;border-color:#243756}'+
+    'html.night #rptImpModal .ri-warn{background:#2b2110;color:#f2c879;border-color:#5a4520}';
+  var st=document.createElement('style'); st.textContent=css; (document.head||document.documentElement).appendChild(st);
+
+  function toast(msg){ if(typeof window.afmsToast==='function'){window.afmsToast(msg);return;}
+    var t=document.getElementById('afmsToast'); if(!t){t=document.createElement('div');t.id='afmsToast';document.body.appendChild(t);}
+    t.textContent=msg;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(function(){t.classList.remove('show');},2200); }
+  function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;'); }
+
+  /* ── reading the file ── */
+  async function pdfLines(buf){
+    var doc=await pdfjsLib.getDocument({data:buf}).promise, out=[];
+    for(var p=1;p<=Math.min(doc.numPages,3);p++){
+      var pg=await doc.getPage(p), tc=await pg.getTextContent(), rows=[];
+      tc.items.forEach(function(it){ if(!it.str||!it.str.trim())return; var y=it.transform[5],x=it.transform[4];
+        var r=null; for(var i=0;i<rows.length;i++){ if(Math.abs(rows[i].y-y)<3){r=rows[i];break;} }
+        if(!r){r={y:y,items:[]};rows.push(r);} r.items.push({x:x,w:it.width||0,s:it.str}); });
+      rows.sort(function(a,b){return b.y-a.y;}).forEach(function(r){
+        r.items.sort(function(a,b){return a.x-b.x;});
+        var s=''; r.items.forEach(function(it,k){ var prev=r.items[k-1]; s+=(k&&it.x-(prev.x+prev.w)>1.2?' ':'')+it.s; });
+        out.push(s); });
+    }
+    return out;
+  }
+  var tessP=null;
+  function loadTess(){
+    if(window.Tesseract) return Promise.resolve();
+    if(!tessP) tessP=new Promise(function(res,rej){ var s=document.createElement('script');
+      s.src='https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js'; s.onload=res;
+      s.onerror=function(){tessP=null;rej(new Error('Could not load the text reader (check internet)'));}; document.head.appendChild(s); });
+    return tessP;
+  }
+  function imgToCanvas(file){
+    return new Promise(function(res,rej){ var url=URL.createObjectURL(file), im=new Image();
+      im.onload=function(){ // upscale small screenshots so small print reads well
+        var sc=Math.max(1,Math.min(3,1800/Math.max(im.width,1))); var c=document.createElement('canvas');
+        c.width=Math.round(im.width*sc); c.height=Math.round(im.height*sc);
+        var g=c.getContext('2d'); g.fillStyle='#fff'; g.fillRect(0,0,c.width,c.height); g.drawImage(im,0,0,c.width,c.height);
+        URL.revokeObjectURL(url); res(c); };
+      im.onerror=function(){URL.revokeObjectURL(url);rej(new Error('Could not open that image'));}; im.src=url; });
+  }
+  async function imageLines(file, onProg){
+    await loadTess(); var c=await imgToCanvas(file);
+    var r=await Tesseract.recognize(c,'eng',{logger:function(m){ if(m.status==='recognizing text'&&onProg) onProg(m.progress); }});
+    return (r.data.text||'').split('\n');
+  }
+  async function readFile(file, onStatus, onProg){
+    var isPdf=/pdf/i.test(file.type)||/\.pdf$/i.test(file.name);
+    if(isPdf){ onStatus('Reading PDF…'); var lines=await pdfLines(await file.arrayBuffer());
+      if(lines.join('').replace(/\s/g,'').length>40) return lines;
+      throw new Error('This PDF has no text layer — upload a screenshot of it instead'); }
+    if(/^image\//i.test(file.type)||/\.(png|jpe?g|webp|heic|bmp|gif)$/i.test(file.name)){
+      onStatus('Reading screenshot… (first time takes a few seconds)'); return imageLines(file,onProg); }
+    throw new Error('Use a PDF or an image (screenshot / photo)');
+  }
+
+  /* ── which report value goes into which form field ── */
+  function ymdToDmy(s){ var p=(s||'').split('-'); return p.length===3?p[2]+'/'+p[1]+'/'+p[0]:s; }
+  function valueFor(key, label, R, keys){
+    var k=(key||'').toLowerCase(), l=(label||'').toLowerCase();
+    var hasCustSign=keys.some(function(x){return /^cust(omer)?_?sign/.test(x);});
+    if(/(^|_)sign($|_)/.test(k) || /signature/.test(l)) return null;
+    if(/^(se_|eng_sign|email|fax|code|department|dept)/.test(k)) return null;
+    if(/test|lastpm/.test(k)) return null;
+    if(k==='next_service'||/next\s*(service|pm)/.test(l)) return R.next?{v:R.next,date:1}:null;
+    if(/^(report_no|wo_number|work_order|wo|order|service_order)$/.test(k) || /work\s*order|\bwo\b|service\s*order/.test(l)) return {v:R.wo};
+    if(k==='afco_id_sn') return {v:[R.afco,R.sn].filter(Boolean).join(' / ')};
+    if(/^(afco|afco_id|asset|asset_id)$/.test(k)) return {v:R.afco};
+    if(/^(serial|serial_no|sn|serialno)$/.test(k) || /serial|s\/n/.test(l)){
+      if(/afco/.test(l)) return {v:[R.sn,R.afco].filter(Boolean).join(' / ')};
+      return {v:R.sn}; }
+    if(k==='model' || /model/.test(l)) return {v:R.model};
+    if(/date/.test(k) || /^(maintdate|instdate)$/.test(k) || /date/.test(l)) return R.date?{v:R.date,date:1}:null;
+    if(/^(engineer|engineer_name|eng_name|se_name|performed_by|technician|fse)$/.test(k) || /engineer|done\s*by|performed\s*by|technician/.test(l)) return {v:R.engineer};
+    if(/^(cust_name|customer_name|custname)$/.test(k) && hasCustSign) return {v:R.contact};
+    if(k==='person' || /person\s*in\s*charge|contact\s*person/.test(l)) return {v:R.contact};
+    if(/^(tel|telephone|phone|mobile)$/.test(k)) return {v:R.mobile};
+    if(/^(site|customer_site|custsite)$/.test(k)) return {v:R.location||R.account};
+    if(k==='location' || /location/.test(l)) return {v:R.location};
+    if(/^(customer|customer_name|cust_name|custname|hospital|account)$/.test(k) || /customer|hospital|site|place/.test(l)) return {v:R.account};
+    if(k==='region') return {v:R.region};
+    if(/^(sw|software|sw_version|software_version)$/.test(k) || /software|s\/w|\bsw\b/.test(l)) return {v:R.sw};
+    if(/^(notes|remarks|comments|observations)$/.test(k) || /notes|remark|observation/.test(l)){
+      var t=[R.work, R.parts?('Parts: '+R.parts):'', R.comments].filter(Boolean).join(' — '); return {v:t}; }
+    return null;
+  }
+  function inputKey(inp){
+    var a=inp.getAttribute('oninput')||inp.getAttribute('onblur')||inp.getAttribute('onchange')||'';
+    var c=a.match(/SetField\(([^)]*)\)/); if(!c) return '';
+    var q=c[1].match(/['"]([A-Za-z_0-9]+)['"]/g); if(!q) return '';
+    return q[q.length-1].replace(/['"]/g,'');
+  }
+  function inputLabel(inp){
+    var lb=inp.previousElementSibling; if(lb&&lb.tagName==='LABEL') return lb.textContent.trim();
+    var p=inp.parentElement, l2=p&&p.querySelector('label'); return l2?l2.textContent.trim():(inp.placeholder||'');
+  }
+
+  /* ── plan for a checklist: [{key,label,value,isDate}] ── */
+  function planChecklist(container, R){
+    var inputs=[].slice.call(container.querySelectorAll('input.ppm-field-input'));
+    var keys=inputs.map(inputKey), seen={}, plan=[];
+    inputs.forEach(function(inp,i){ var k=keys[i]; if(!k||seen[k])return; seen[k]=1;
+      var lab=inputLabel(inp), r=valueFor(k,lab,R,keys);
+      if(r&&r.v) plan.push({key:k,label:lab,value:r.v,isDate:!!r.date}); });
+    return plan;
+  }
+  function applyChecklist(container, plan){
+    var n=0;
+    plan.forEach(function(p){
+      var inps=[].slice.call(container.querySelectorAll('input.ppm-field-input')).filter(function(x){return inputKey(x)===p.key;});
+      inps.forEach(function(inp){
+        var v=p.value; if(p.isDate) v=(inp.type==='date')?v:ymdToDmy(v);
+        inp.value=v; ['input','change','blur'].forEach(function(ev){ try{inp.dispatchEvent(new Event(ev));}catch(e){} });
+        n++; });
+    });
+    return n;
+  }
+
+  /* ── plan for the Fillable Empty Service Report (srv_* fields) ── */
+  var SRV=[['wo','Work Order No','wo'],['datetime','Date & Time','_dt'],['account','Account Name','account'],['location','Location','location'],
+    ['contact','Contact','contact'],['mobile','Contact Mobile','mobile'],['afco','AFCO ID','afco'],['sn','SN','sn'],['otype','Order Type','orderType'],
+    ['model','Model','model'],['status','Status','status'],['purpose','Purpose of Visit','purpose'],['problem','Problem Description','problem'],
+    ['performed','Work Performed','work'],['comments','Comments & Recommendation','comments'],['custname','Customer Name','contact'],['fse','FSE Name','engineer']];
+  function planSrv(R){
+    var plan=[]; SRV.forEach(function(s){ var v=s[2]==='_dt'?(R.date?ymdToDmy(R.date)+(R.start?'  '+R.start:''):''):R[s[2]];
+      if(v) plan.push({key:s[0],label:s[1],value:v}); });
+    if(R.partRows&&R.partRows.length) plan.push({key:'_parts',label:'Parts used',value:R.partRows.map(function(r){return r[0]+' · '+r[1]+' ×'+r[3];}).join('; '),rows:R.partRows});
+    if(R.timeRows&&R.timeRows.length) plan.push({key:'_times',label:'Work time rows',value:R.timeRows.length+' row(s): '+R.timeRows.map(function(r){return r[5]+' '+r[3]+'h';}).join(', '),rows:R.timeRows});
+    return plan;
+  }
+  function applySrv(plan){
+    var n=0;
+    plan.forEach(function(p){
+      if(p.key==='_parts'||p.key==='_times'){
+        var tb=document.getElementById(p.key==='_parts'?'srvParts':'srvTimes'); if(!tb)return;
+        var cls=p.key==='_parts'?['p-num','p-desc','p-sn','p-qty']:['t-name','t-start','t-end','t-hrs','t-act','t-line'];
+        tb.innerHTML=''; p.rows.forEach(function(r){ (p.key==='_parts'?srvAddPart:srvAddTime)(); var tr=tb.lastElementChild;
+          cls.forEach(function(c,i){ var el=tr.querySelector('.'+c); if(el) el.value=r[i]||''; }); n++; });
+        return; }
+      var el=document.getElementById('srv_'+p.key); if(el){ el.value=p.value; n++; }
+    });
+    return n;
+  }
+
+  /* ── modal ── */
+  var M, ctx=null;
+  function modal(){
+    if(M) return M;
+    M=document.createElement('div'); M.id='rptImpModal';
+    M.innerHTML='<div class="ri-card"><div class="ri-head"><div class="ri-title">📄 Import service report</div><button class="ri-x" aria-label="Close">✕</button></div>'+
+      '<div class="ri-body"></div><div class="ri-foot"></div></div><input type="file" accept="application/pdf,.pdf,image/*" style="display:none">';
+    document.body.appendChild(M);
+    M.querySelector('.ri-x').onclick=close;
+    M.addEventListener('click',function(e){ if(e.target===M) close(); });
+    M.querySelector('input[type=file]').onchange=function(){ var f=this.files&&this.files[0]; this.value=''; if(f) handle(f); };
+    return M;
+  }
+  function close(){ if(M) M.classList.remove('open'); ctx=null; }
+  function pickView(msg){
+    var b=M.querySelector('.ri-body'), f=M.querySelector('.ri-foot');
+    b.innerHTML='<div class="ri-drop" tabindex="0"><b>Upload the AFMS service report</b><span>PDF (best) or a screenshot / photo of it · you can also paste a screenshot (Ctrl+V)</span></div>'+
+      '<div class="ri-status">'+(msg?esc(msg):'')+'</div><div class="ri-bar"><i></i></div>';
+    f.innerHTML='<button class="ri-btn" data-a="x">Cancel</button>';
+    f.querySelector('[data-a=x]').onclick=close;
+    var d=b.querySelector('.ri-drop'), fi=M.querySelector('input[type=file]');
+    d.onclick=function(){ fi.click(); };
+    d.ondragover=function(e){e.preventDefault();d.classList.add('over');};
+    d.ondragleave=function(){d.classList.remove('over');};
+    d.ondrop=function(e){e.preventDefault();d.classList.remove('over');var fl=e.dataTransfer.files&&e.dataTransfer.files[0];if(fl)handle(fl);};
+  }
+  function status(t){ var s=M.querySelector('.ri-status'); if(s) s.textContent=t; }
+  function prog(p){ var bar=M.querySelector('.ri-bar'); if(!bar)return; bar.style.display='block'; bar.firstChild.style.width=Math.round(p*100)+'%'; }
+  async function handle(file){
+    if(!ctx) return;
+    try{
+      var lines=await readFile(file,status,prog);
+      var R=afmsParseReport(lines);
+      if(!R.wo && !R.sn && !R.account) throw new Error('Couldn\u2019t find AFMS report details in that file — try a clearer screenshot or the PDF');
+      previewView(R);
+    }catch(err){ pickView('⚠ '+err.message); }
+  }
+  function previewView(R){
+    var plan=ctx.type==='srv'?planSrv(R):planChecklist(ctx.container,R);
+    var b=M.querySelector('.ri-body'), f=M.querySelector('.ri-foot'), h='';
+    h+='<div class="ri-sum">'+esc([R.wo,R.model,R.sn?('SN '+R.sn):'',R.account].filter(Boolean).join(' · '))+'</div>';
+    if(ctx.device && R.model){ var a=ctx.device.toLowerCase().replace(/[^a-z0-9]/g,''), m=R.model.toLowerCase().replace(/[^a-z0-9]/g,'');
+      if(a && m && a.indexOf(m)<0 && m.indexOf(a)<0) h+='<div class="ri-warn">This report is for <b>'+esc(R.model)+'</b>, but this checklist is for <b>'+esc(ctx.device)+'</b>. Check you picked the right report.</div>'; }
+    if(!plan.length){ h+='<div class="ri-status">None of this form\u2019s fields match the report.</div>'; }
+    else{
+      h+='<table>'; plan.forEach(function(p,i){ var dv=p.isDate?ymdToDmy(p.value):p.value;
+        h+='<tr><td class="ri-c"><input type="checkbox" checked data-i="'+i+'"></td><td class="ri-l">'+esc(p.label)+'</td><td>'+
+          (p.rows?'<span style="font-size:12.5px">'+esc(p.value)+'</span>':'<input type="text" data-i="'+i+'" value="'+esc(dv)+'">')+'</td></tr>'; });
+      h+='</table>';
+    }
+    b.innerHTML=h;
+    f.innerHTML='<button class="ri-btn" data-a="b">Another file</button><button class="ri-btn pri" data-a="ok"'+(plan.length?'':' disabled')+'>Fill '+plan.length+' field'+(plan.length===1?'':'s')+'</button>';
+    f.querySelector('[data-a=b]').onclick=function(){ pickView(''); };
+    f.querySelector('[data-a=ok]').onclick=function(){
+      var use=[]; plan.forEach(function(p,i){ var cb=b.querySelector('input[type=checkbox][data-i="'+i+'"]'); if(!cb||!cb.checked)return;
+        var ti=b.querySelector('input[type=text][data-i="'+i+'"]');
+        if(ti){ var v=ti.value.trim(); if(p.isDate){ var d=v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/); v=d?d[3]+'-'+('0'+d[2]).slice(-2)+'-'+('0'+d[1]).slice(-2):v; } p.value=v; }
+        if(p.value) use.push(p); });
+      var n=ctx.type==='srv'?applySrv(use):applyChecklist(ctx.container,use);
+      close(); toast(n?('Filled '+n+' field'+(n===1?'':'s')+' from the service report'):'Nothing was filled');
+    };
+  }
+  function open(c){
+    ctx=c; modal(); pickView(''); M.classList.add('open');
+  }
+  document.addEventListener('paste',function(e){
+    if(!ctx||!M||!M.classList.contains('open')) return;
+    var it=[].slice.call((e.clipboardData&&e.clipboardData.items)||[]).filter(function(x){return /^image\//.test(x.type)||x.type==='application/pdf';})[0];
+    if(it){ e.preventDefault(); handle(it.getAsFile()); }
+  });
+
+  /* ── buttons ── */
+  window.afmsOpenReportImport=function(btn){
+    var c=btn.parentElement; while(c&&c!==document.body&&!c.querySelector('input.ppm-field-input')) c=c.parentElement;
+    if(!c||c===document.body){ toast('No fillable fields here'); return; }
+    var t=c.querySelector('.ppm-title'), dev=t?(t.textContent.split('—').pop()||'').trim():'';
+    open({type:'chk',container:c,device:dev});
+  };
+  window.afmsOpenSrvImport=function(){ open({type:'srv'}); };
+  function addButtons(root){
+    var rows=(root.querySelectorAll?root.querySelectorAll('.ppm-import-row'):[]);
+    [].forEach.call(rows,function(r){
+      if(r.classList.contains('ppm-report-btn')) return;
+      var nx=r.nextElementSibling; if(nx&&nx.classList.contains('ppm-report-btn')) return;
+      var b=document.createElement('button'); b.type='button'; b.className='ppm-import-row ppm-report-btn';
+      b.innerHTML='📄 Import service report'; b.title='Fill this form from an AFMS service report (PDF or screenshot)';
+      b.onclick=function(){ window.afmsOpenReportImport(b); };
+      r.parentNode.insertBefore(b, r.nextSibling);
+    });
+    var sb=document.getElementById('srvBody');
+    if(sb && sb.dataset.built && !document.getElementById('srvImportBtn')){
+      var b2=document.createElement('button'); b2.type='button'; b2.id='srvImportBtn'; b2.className='ppm-import-row';
+      b2.innerHTML='📄 Import service report'; b2.onclick=window.afmsOpenSrvImport; sb.insertBefore(b2, sb.firstChild);
+    }
+  }
+  function start(){
+    addButtons(document);
+    new MutationObserver(function(muts){
+      for(var i=0;i<muts.length;i++){ var a=muts[i].addedNodes;
+        for(var j=0;j<a.length;j++){ var n=a[j]; if(n.nodeType!==1) continue;
+          if(n.classList&&n.classList.contains('ppm-report-btn')) continue;
+          if((n.classList&&n.classList.contains('ppm-import-row'))||(n.querySelector&&n.querySelector('.ppm-import-row'))||n.id==='srvBody'||(n.closest&&n.closest('#srvBody'))){ addButtons(document); return; } } }
+    }).observe(document.body,{childList:true,subtree:true});
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',start); else start();
+})();
+</script>
+
 </body>
 </html>
