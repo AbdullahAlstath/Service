@@ -11817,9 +11817,440 @@ async function qualGenerate(id){
 function qualSeg(dev,which,btn){var pan=document.getElementById(dev+'PanelQual');if(!pan)return;var bs=pan.querySelectorAll('[data-q]');for(var i=0;i<bs.length;i++){bs[i].classList.toggle('active', btn?(bs[i]===btn):(bs[i].getAttribute('data-q')===which));}qualInit(dev+'_'+which, dev+'QualHost');}
 </script>
 <script id="reportImport">
-/* Import service report — fills checklist fields on every device (and the Fillable Service Report) from an AFMS service report PDF or screenshot. Self-contained & removable. */
-/* AFMS service report → structured data. Works on text from a PDF (pdf.js)
-   or from OCR of a screenshot (Tesseract). Input: array of text lines. */
+/* Import service report — fills checklist fields on every device (and the Fillable Service Report) from an AFMS service report PDF or screenshot. Self-contained & removable.
+   Reading: values are found by their position next to each printed label (screenshots via OCR, PDFs via their text layer).
+   Every value is plain English text: Arabic / non-Latin characters are removed so the generated PDFs never fail. */
+/* ── AFMS service report: layout-aware reader ──────────────────────────────
+   Works on positioned words (from OCR of a screenshot, or from a PDF's text
+   layer) and reads every value by where it sits next to its printed label.
+   Everything returned is plain English text: Arabic and other non-Latin
+   characters are removed. */
+function afmsLatin(s){
+  return String(s==null?'':s)
+    .replace(/[\u2018\u2019\u201A\u201B\u2032`´]/g,"'").replace(/[\u201C\u201D\u201E\u2033]/g,'"')
+    .replace(/[\u2010-\u2015\u2212]/g,'-').replace(/\u2026/g,'...').replace(/[\u00A0\u2000-\u200B\u202F]/g,' ')
+    .normalize('NFKD').replace(/[\u0300-\u036f]/g,'')
+    .replace(/[^\x20-\x7E]/g,' ').replace(/\s+/g,' ').trim();
+}
+/* Clean a screenshot for OCR (RGBA pixel data, in place):
+   - rows on a mid-grey band (the section headings) are inverted so their white
+     text becomes black and is read;
+   - everything else: dark = ink;
+   - long straight runs (table rules) are erased so they don't break lines. */
+function afmsPrepPixels(d, W, H, thr){
+  thr = thr || 165;
+  var n=W*H, lum=new Uint8Array(n), ink=new Uint8Array(n), i, x, y;
+  for (i=0;i<n;i++){ var p=i*4; lum[i]=(0.299*d[p]+0.587*d[p+1]+0.114*d[p+2])|0; }
+  var hist=new Uint32Array(256);
+  for (y=0;y<H;y++){
+    var o=y*W, b, best=0, bestB=0;
+    hist.fill(0); for (x=0;x<W;x++) hist[lum[o+x]]++;
+    // a heading band is one flat grey: most of the row sits in one narrow shade
+    var win=0; for (b=110;b<126;b++) win+=hist[b];
+    for (b=110;b+16<=221;b++){ if (win>best){ best=win; bestB=b; } win+=hist[b+16]-hist[b]; }
+    if (best > W*0.35){
+      var lo=bestB, hi=bestB+15, gx0=-1, gx1=-1, cut=Math.min(250, bestB+8+38);
+      for (x=0;x<W;x++){ var v0=lum[o+x]; if (v0>=lo && v0<=hi){ if (gx0<0) gx0=x; gx1=x; } }
+      for (x=0;x<W;x++) ink[o+x] = (x>=gx0 && x<=gx1) ? (lum[o+x] > cut ? 1 : 0) : (lum[o+x] < thr ? 1 : 0);
+    } else {
+      for (x=0;x<W;x++) ink[o+x] = lum[o+x] < thr ? 1 : 0;
+    }
+  }
+  /* table rules: long thin runs of not-white pixels (small gaps allowed, so a
+     rule that touches a line of text is still found). Only the thin part is
+     erased, so letters the rule crosses keep their strokes. */
+  var L=Math.max(40, Math.round(W*0.055)), G=3, T=Math.max(3, Math.round(W/650));
+  var lm=new Uint8Array(n), kill=new Uint8Array(n), s, last, k, t;
+  for (i=0;i<n;i++) lm[i] = lum[i] < 232 ? 1 : 0;
+  for (y=0;y<H;y++){ s=-1; last=-1; var o2=y*W;
+    for (x=0;x<=W;x++){ var on = x<W && lm[o2+x];
+      if (on){ if (s<0) s=x; last=x; }
+      else if (s>=0 && (x>=W || x-last>G)){
+        if (last-s+1>=L) for (k=s;k<=last;k++){ if (!lm[o2+k]) continue;
+          var up=0, dn=0; for (t=1;t<=T+1 && y-t>=0 && lm[o2+k-t*W];t++) up++; for (t=1;t<=T+1 && y+t<H && lm[o2+k+t*W];t++) dn++;
+          if (up+dn+1 <= T) kill[o2+k]=1; }
+        s=-1; } } }
+  for (x=0;x<W;x++){ s=-1; last=-1;
+    for (y=0;y<=H;y++){ var on2 = y<H && lm[y*W+x];
+      if (on2){ if (s<0) s=y; last=y; }
+      else if (s>=0 && (y>=H || y-last>G)){
+        if (last-s+1>=L) for (k=s;k<=last;k++){ var p2=k*W+x; if (!lm[p2]) continue;
+          var lf=0, rt=0; for (t=1;t<=T+1 && x-t>=0 && lm[p2-t];t++) lf++; for (t=1;t<=T+1 && x+t<W && lm[p2+t];t++) rt++;
+          if (lf+rt+1 <= T) kill[p2]=1; }
+        s=-1; } } }
+  for (i=0;i<n;i++){ var vv=(ink[i] && !kill[i]) ? 0 : 255, q=i*4; d[q]=d[q+1]=d[q+2]=vv; d[q+3]=255; }
+}
+
+/* The report page inside a screenshot: drops dark viewer margins, status
+   bars and toolbars. RGBA data -> {x,y,w,h}. */
+function afmsPageBox(d, W, H){
+  function bright(i){ var p=i*4; return (0.299*d[p]+0.587*d[p+1]+0.114*d[p+2]) > 200; }
+  var rows=[], x, y, c;
+  for (y=0;y<H;y++){ c=0; for (x=0;x<W;x+=2) if (bright(y*W+x)) c++; rows.push(c/(W/2)); }
+  var y0=0, y1=H-1; while (y0<H && rows[y0]<0.6) y0++; while (y1>y0 && rows[y1]<0.6) y1--;
+  if (y1-y0 < H*0.25) return {x:0, y:0, w:W, h:H};
+  var x0=0, x1=W-1, colB=function(xx){ var n=0, t=0; for (var yy=y0;yy<=y1;yy+=3){ t++; if (bright(yy*W+xx)) n++; } return n/t; };
+  while (x0<W && colB(x0)<0.6) x0++; while (x1>x0 && colB(x1)<0.6) x1--;
+  if (x1-x0 < W*0.25) { x0=0; x1=W-1; }
+  return {x:x0, y:y0, w:x1-x0+1, h:y1-y0+1};
+}
+/* Skew of a page photo (radians), from how sharply the text rows line up when
+   the image is sheared by each candidate angle. RGBA data of a small copy. */
+function afmsSkewAngle(d, W, H){
+  var ink=[], x, y;
+  for (y=0;y<H;y++) for (x=0;x<W;x++){ var p=(y*W+x)*4; if (0.299*d[p]+0.587*d[p+1]+0.114*d[p+2] < 150) ink.push(x, y); }
+  if (ink.length < 400) return 0;
+  var best=0, bestA=0, prof=new Float64Array(H*2+10);
+  for (var a=-3; a<=3.0001; a+=0.1){
+    var t=Math.tan(a*Math.PI/180); prof.fill(0);
+    for (var i=0;i<ink.length;i+=2){ var r=Math.round(ink[i+1] - ink[i]*t) + H; if (r>=0 && r<prof.length) prof[r]++; }
+    var sc=0; for (var k=1;k<prof.length;k++){ var df=prof[k]-prof[k-1]; sc+=df*df; }
+    if (sc > best){ best=sc; bestA=a; }
+  }
+  return Math.abs(bestA) < 0.15 ? 0 : bestA*Math.PI/180;
+}
+/* words: [{t, x0, y0, x1, y1, c(confidence 0-100, optional)}] in any pixel/point units, y downwards */
+function afmsParseWords(words){
+  var R = {_c:{}, _b:{}};
+  var W = [];
+  words.forEach(function(w){
+    var t = afmsLatin(w.t).replace(/^[|\[\]{}_"`]+|[|\[\]{}_"`]+$/g,'');
+    if (!t) return;
+    if (w.c != null && ((w.c < 35 && !/[A-Za-z0-9]{2}/.test(t)) || (w.c < 20 && t.length <= 2))) return;   // OCR noise
+    W.push({t:t, x0:w.x0, y0:w.y0, x1:w.x1, y1:w.y1, c:(w.c==null?99:w.c), cy:(w.y0+w.y1)/2});
+  });
+  if (!W.length) return R;
+  var hs = W.filter(function(w){ return /[A-Za-z0-9]{2,}/.test(w.t); }).map(function(w){ return w.y1-w.y0; }).sort(function(a,b){return a-b;});
+  var H = hs.length ? hs[Math.floor(hs.length/2)] : 10;
+
+  /* straighten: a photo taken at a slight angle makes rows slope. Measure the
+     slope from words that sit on the same row far apart, and undo it. */
+  var sl=[]; var Ws=W.filter(function(w){ return w.t.length>=2; });
+  for (var a1=0;a1<Ws.length;a1++) for (var b1=a1+1;b1<Ws.length;b1++){
+    var u=Ws[a1], v=Ws[b1], dx=(v.x0+v.x1-u.x0-u.x1)/2, dy=v.cy-u.cy;
+    if (Math.abs(dx) > H*12 && Math.abs(dy) < H*0.9 && Math.abs(v.y1-v.y0-(u.y1-u.y0)) < H*0.3) sl.push(dy/dx); }
+  if (sl.length > 20){
+    sl.sort(function(a,b){return a-b;}); var slope=sl[Math.floor(sl.length/2)];
+    if (Math.abs(slope) > 0.002 && Math.abs(slope) < 0.08) W.forEach(function(w){ var off=slope*(w.x0+w.x1)/2; w.y0-=off; w.y1-=off; w.cy-=off; });
+  }
+  /* lines: words whose vertical centres line up */
+  W.sort(function(a,b){ return a.cy-b.cy; });
+  var lines = [];
+  W.forEach(function(w){
+    var best=null, bd=1e9;
+    for (var i=lines.length-1; i>=0 && i>=lines.length-6; i--){ var d=Math.abs(lines[i].cy-w.cy); if (d<bd){ bd=d; best=lines[i]; } }
+    if (best && bd < H*0.55){ best.w.push(w); best.cy=(best.cy*(best.w.length-1)+w.cy)/best.w.length; }
+    else lines.push({cy:w.cy, w:[w]});
+  });
+  lines.forEach(function(l){ l.w.sort(function(a,b){return a.x0-b.x0;}); l.text=l.w.map(function(w){return w.t;}).join(' ');
+    l.x0=l.w[0].x0; l.x1=l.w[l.w.length-1].x1; });
+  lines.sort(function(a,b){ return a.cy-b.cy; });
+  var ALL = lines.map(function(l){ return l.text; }).join('\n');
+
+  function nrm(s){ return s.toLowerCase().replace(/[^a-z0-9]/g,''); }
+  function lev(a,b){ if (a===b) return 0; var m=a.length, n=b.length, d=[], i, j; for (i=0;i<=m;i++){ d[i]=[i]; } for (j=0;j<=n;j++) d[0][j]=j;
+    for (i=1;i<=m;i++) for (j=1;j<=n;j++) d[i][j]=Math.min(d[i-1][j]+1, d[i][j-1]+1, d[i-1][j-1]+(a[i-1]===b[j-1]?0:1)); return d[m][n]; }
+  /* find a printed label (one to four words), tolerant to small OCR mistakes */
+  function findLabel(target, opts){
+    opts = opts || {}; var tn = nrm(target), tol = opts.exact ? 0 : (tn.length>=12 ? 3 : tn.length>=10 ? 2 : tn.length>=5 ? 1 : 0), hits=[];
+    lines.forEach(function(l, li){
+      for (var i=0;i<l.w.length;i++){
+        var s='';
+        for (var j=i;j<l.w.length && j<i+4;j++){
+          s += nrm(l.w[j].t);
+          if (s.length > tn.length+2) break;
+          var cand = s;
+          // allow a trailing ":" glued value? no: compare the label part only
+          var dist = lev(cand, tn);
+          if (dist <= tol && (!opts.not || !opts.not.test(l.text.slice(0)))) {
+            hits.push({li:li, i:i, j:j, x0:l.w[i].x0, x1:l.w[j].x1, y0:Math.min(l.w[i].y0,l.w[j].y0), y1:Math.max(l.w[i].y1,l.w[j].y1), cy:l.cy, d:dist});
+          }
+        }
+      }
+    });
+    hits.sort(function(a,b){ return a.d-b.d || a.cy-b.cy; });
+    return opts.all ? hits : hits[0] || null;
+  }
+  function wordsRightOf(lab, stopX){
+    var l = lines[lab.li], out=[];
+    for (var k=lab.j+1;k<l.w.length;k++){
+      var w=l.w[k]; if (stopX!=null && w.x0 >= stopX) break;
+      if (out.length && w.x0 - out[out.length-1].x1 > H*3.2) break;   // jumped to another column
+      out.push(w);
+    }
+    return out;
+  }
+  var lastC = 0, lastB = null;
+  function txt(ws){ lastC = ws.length ? Math.min.apply(null, ws.map(function(w){ return w.c; })) : 0;
+    lastB = ws.length ? {x0:Math.min.apply(null, ws.map(function(w){return w.x0;})), y0:Math.min.apply(null, ws.map(function(w){return w.y0;})),
+                         x1:Math.max.apply(null, ws.map(function(w){return w.x1;})), y1:Math.max.apply(null, ws.map(function(w){return w.y1;}))} : null;
+    return ws.map(function(w){return w.t;}).join(' ').replace(/^[\s:;.,|_\-]+/,'').replace(/[\s|_]+$/,'').trim(); }
+  function tidyName(v){ return v.replace(/\s*[|\[\]{}]\s*/g,' ').replace(/\s+/g,' ').replace(/[\s,;:]+$/,'').trim(); }
+  function mostlyDigits(v){ var dg=(v.match(/[0-9]/g)||[]).length; return v.length && dg/v.replace(/[^A-Za-z0-9]/g,'').length >= 0.8; }
+  function fixDigits(v){ return v.replace(/[Oo]/g,'0').replace(/[Il|]/g,'1').replace(/[SsB]/g,function(c){ return c==='B'?'8':'5'; }); }
+
+  /* ── header ── */
+  var wo = ALL.match(/W\s*[O0Q]\s*[-~=_.]?\s*(\d{6,9})\b/i);
+  if (wo){ R.wo = 'WO-' + wo[1]; var woW = W.filter(function(w){ return w.t.indexOf(wo[1].slice(-4))>=0; })[0]; R._c.wo = woW ? woW.c : 50; if (woW) R._b.wo={x0:woW.x0,y0:woW.y0,x1:woW.x1,y1:woW.y1}; }
+  var dt = ALL.match(/DATE\s*&?\s*TIME\s*[:;.]?\s*(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4})/i);
+  if (dt) R.reportDate = dt[3]+'-'+('0'+dt[2]).slice(-2)+'-'+('0'+dt[1]).slice(-2);
+  var dtt = ALL.match(/DATE\s*&?\s*TIME\s*[:;.]?\s*\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{4}\s+(\d{1,2}[:.~]\d{2})\s*([AP]\.?M)?/i);
+  if (dtt) R.reportTime = dtt[1].replace(/[.~]/,':') + (dtt[2] ? ' ' + dtt[2].replace('.','').toUpperCase() : '');
+
+  var locL = findLabel('Location');
+  var accL = findLabel('Account Name');
+  var mobL = findLabel('Contact Mobile');
+  var conL = null;
+  findLabel('Contact', {all:true}).forEach(function(h){
+    if (conL) return; var l=lines[h.li]; var nxt=l.w[h.j+1];
+    if (nxt && /^mob/i.test(nxt.t)) return;                       // that is "Contact Mobile"
+    if (mobL && h.li===mobL.li && Math.abs(h.x0-mobL.x0)<H) return;
+    conL = h;
+  });
+  var colX = locL ? locL.x0 - H*0.6 : null;                        // left column ends where "Location" starts
+  if (accL){ R.account = tidyName(txt(wordsRightOf(accL, colX))); R._c.account=lastC; }
+  if (conL){ R.contact = tidyName(txt(wordsRightOf(conL, colX))).replace(/[^A-Za-z' .\-]/g,'').trim(); R._c.contact=lastC; }
+  if (mobL){ var mv = txt(wordsRightOf(mobL, colX)); R._c.mobile=lastC; R._b.mobile=lastB; var mm = mv.replace(/[Oo]/g,'0').match(/\+?\d[\d\s\-]{7,}\d/); if (mm) R.mobile = mm[0].replace(/[\s\-]/g,''); }
+  if (locL){ R.location = tidyName(txt(wordsRightOf(locL, null))); R._c.location=lastC; }
+
+  /* ── work order details table (2 rows x 3 label/value pairs) ── */
+  var T = { afco:findLabel('AFCO ID'), sn:null, otype:findLabel('Order Type'), model:findLabel('Model',{exact:true}) || findLabel('Model'),
+            status:findLabel('Status'), purpose:findLabel('Purpose of') };
+  var r1 = T.afco || T.otype, r2 = T.model || T.status || T.purpose;
+  if (r1){ findLabel('SN',{all:true,exact:true}).forEach(function(h){ if (!T.sn && Math.abs(h.cy-r1.cy) < H*1.2 && h.x0 > r1.x0) T.sn=h; }); }
+  if (!r2 && r1) r2 = {cy:r1.cy + H*2.4};
+  if (!r1 && r2) r1 = {cy:r2.cy - H*2.4};
+  if (r1 && r2){
+    var pitch = Math.max(H*1.6, r2.cy - r1.cy);
+    var c1 = (T.afco||T.model||{}).x0, c2 = (T.sn||T.status||{}).x0, c3 = (T.otype||T.purpose||{}).x0;
+    if (c1!=null && c3!=null){
+      var tw = (c3 - c1)/0.667;                                  // table width from label columns
+      if (c2==null) c2 = c1 + tw*0.393;
+      var cols = [[c1, c2, 0.112], [c2, c3, 0.109], [c3, c1 + tw*1.02, 0.134]];
+      var cell = function(row, ci, wrap, code){
+        var top = row.cy - pitch*0.5, bot = row.cy + (wrap ? pitch*0.85 : pitch*0.5);
+        var x0 = cols[ci][0] + cols[ci][2]*tw*0.72, x1 = cols[ci][1] - H*0.3, ws=[];
+        lines.forEach(function(l){ if (l.cy < top || l.cy > bot) return; l.w.forEach(function(w){ if (w.x0 >= x0 && w.x0 < x1){
+          if (l.cy > row.cy + H*0.6 && (w.c < 60 || w.t.replace(/[^A-Za-z0-9]/g,'').length < 2)) return;   // stray marks under the row
+          ws.push(w); } }); });
+        ws.sort(function(a,b){ return (Math.abs(a.cy-b.cy) > H*0.6 ? a.cy-b.cy : a.x0-b.x0); });
+        var LBL=['status','model','afcoid','afco','sn','ordertype','order','type','purposeof','purpose','visit'];
+        var isLbl=function(w){ var t=nrm(w.t); return t.length>=2 && LBL.some(function(l){ return lev(t,l) <= (l.length>=5?1:0); }); };
+        while (ws.length && isLbl(ws[ws.length-1])) ws.pop();
+        while (ws.length && isLbl(ws[0])) ws.shift();
+        if (code){ ws = ws.filter(function(w){ return /\d/.test(w.t) || /^[A-Z0-9\-]{3,}$/.test(w.t); }); return txt(ws).replace(/\s+/g,''); }
+        return txt(ws).replace(/\s*\|\s*/g,' ');
+      };
+      R.afco = cell(r1,0,false,true); R._c.afco=lastC; R._b.afco=lastB;
+      R.sn = cell(r1,1,false,true); R._c.sn=lastC; R._b.sn=lastB;
+      R.orderType = tidyName(cell(r1,2,false)); R._c.orderType=lastC;
+      R.model = tidyName(cell(r2,0,true)).replace(/-\s+(?=\w)/g,'-').replace(/([a-z])I(?=[A-Z]{2})/g,'$1'); R._c.model=lastC;
+      R.status = (cell(r2,1).match(/[A-Za-z]{3,}/)||[''])[0]; R._c.status=lastC;
+      R.purpose = tidyName(cell(r2,2,true)).replace(/^Visit\s+/i,''); R._c.purpose=lastC;
+      if (R.afco && mostlyDigits(R.afco)) R.afco = fixDigits(R.afco);
+      if (R.sn && mostlyDigits(R.sn)) R.sn = fixDigits(R.sn);
+      R._tableBottom = r2.cy + pitch*0.6;
+    }
+  }
+
+  /* ── free-text sections, located by their (grey) headings ── */
+  var hP = findLabel('PROBLEM DESCRIPTION'), hW = findLabel('WORK PERFORMED'),
+      hC = findLabel('WORK ORDER CLOSURE DETAILS'), hR = findLabel('COMMENTS AND RECOMMENDATIONS'),
+      hU = findLabel('PARTS USED'), hT = findLabel('WORK TIME DETAILS'), hPN = findLabel('Part Number');
+  function between(y0, y1, xmin, xmax){
+    return lines.filter(function(l){ return l.cy > y0 + H*0.5 && l.cy < y1 - H*0.5; }).map(function(l){
+      return txt(l.w.filter(function(w){ return (xmin==null || w.x0 >= xmin - H) && (xmax==null || w.x0 < xmax); }));
+    }).filter(Boolean).join(' ').replace(/\s+/g,' ').trim();
+  }
+  var partsY = hU ? hU.cy : hPN ? hPN.cy - H*2 : null;
+  if (hP && hW) R.problem = between(hP.cy, hW.cy);
+  if (hW && (hC || hR)) R.work = between(hW.cy, (hC||hR).cy);
+  if ((hC || hR) && partsY){
+    var hy = (hC||hR).cy, splitX = hR ? hR.x0 : null;
+    R.closure = between(hy, partsY, null, splitX);
+    if (splitX!=null) R.comments = between(hy, partsY, splitX, null);
+  }
+  /* no headings read: fall back to row order under the details table */
+  if (!R.problem && !R.work && R._tableBottom && partsY){
+    var HEADS=['problemdescription','workperformed','workorderclosuredetails','commentsandrecommendations','partsused'];
+    var isHead=function(t){ var n=nrm(t); return HEADS.some(function(h){ return lev(n,h) <= 4 || (n.length>h.length && lev(n.slice(0,h.length),h) <= 3); }); };
+    var blk = lines.filter(function(l){ return l.cy > R._tableBottom && l.cy < partsY - H*0.5; }).map(function(l){ return l.text; });
+    blk = blk.map(function(t){ var wds=t.split(' '), k=0; for (var e=1;e<=Math.min(5,wds.length);e++) if (isHead(wds.slice(0,e).join(' '))) k=e; return wds.slice(k).join(' '); }).filter(function(t){ return t && !isHead(t); });
+    if (blk.length) R.problem = blk[0];
+    if (blk.length > 2){ R.closure = blk[blk.length-1]; R.work = blk.slice(1,-1).join(' '); }
+    else if (blk.length > 1) R.work = blk[1];
+  }
+
+  /* ── parts used ── */
+  R.partRows = [];
+  if (hPN){
+    var endY = hT ? hT.cy : 1e9, qtyX = null;
+    var qL = lines[hPN.li].w.filter(function(w){ return /^qty$/i.test(w.t); })[0]; if (qL) qtyX = qL.x0 - H;
+    lines.forEach(function(l){
+      if (l.cy <= hPN.cy + H*0.5 || l.cy >= endY - H*0.5) return;
+      if (/start\s*date|name\s+start/i.test(l.text)) return;
+      var m = l.text.match(/^([A-Z0-9][A-Z0-9.\-]{3,})\s+(.+?)\s+(\d{1,3})$/i);
+      if (m && /\d/.test(m[1])) R.partRows.push([m[1], m[2], '', m[3]]);
+    });
+  }
+
+  var fse = findLabel('FSE Name'), cnL = findLabel('Customer Name');
+  /* ── work time rows ── */
+  R.timeRows = [];
+  var D = '(\\d{4}[-\\/.]\\d{1,2}[-\\/.]\\d{1,2}|\\d{1,2}[-\\/.]\\d{1,2}[-\\/.]\\d{4}|20\\d{6})', TM = '(\\d{1,2}[:.~]\\d{2})\\s*([AP]\\.?M)?';
+  var rowRe = new RegExp('^(.*?[A-Za-z].*?)\\s+' + D + '\\s+' + TM + '\\s+' + D + '\\s+' + TM + '\\s+(\\S+)\\s+\\W*S\\S*\\s+\\W*(Labou?r|Trave\\S*)', 'i');
+  function ymd(s){ if (/^\d{8}$/.test(s)) s=s.slice(0,4)+'-'+s.slice(4,6)+'-'+s.slice(6); var p=s.split(/[-\/.]/); return p[0].length===4 ? p[0]+'-'+('0'+p[1]).slice(-2)+'-'+('0'+p[2]).slice(-2) : p[2]+'-'+('0'+p[1]).slice(-2)+'-'+('0'+p[0]).slice(-2); }
+  function mins(d, t, ap){ var p=d.split('-').map(Number), q=t.split(/[:.~]/).map(Number), h=ap ? q[0]%12 : q[0]; if (/p/i.test(ap)) h+=12;
+    return Date.UTC(p[0],p[1]-1,p[2],h,q[1])/60000; }
+  /* rows of the table: one per name in the first column; every word in the
+     row's band is put under its column header (so a time that wraps onto a
+     second line, e.g. "11:33" / "AM", is joined back up) */
+  var rowTexts = [];
+  var hS = findLabel('Start Date/Time', {all:true}), hE = findLabel('End Date/Time', {all:true}), hH = findLabel('Total Hours', {all:true});
+  var stopY = Math.min(fse ? fse.cy : 1e9, cnL ? cnL.cy : 1e9);
+  if (hS.length && hE.length){
+    var sx = hS[0].x0, ex = hE[0].x0, tx = hH.length ? hH[0].x0 : ex + (ex - sx), top = Math.min.apply(null, hS.map(function(h){return h.cy;}));
+    var hdrY = hS.map(function(h){ return h.cy; });
+    var nameWs = [];
+    lines.forEach(function(l){ if (l.cy <= top || l.cy >= stopY - H*0.5) return;
+      if (hdrY.some(function(y){ return Math.abs(y - l.cy) < H*0.6; })) return;
+      l.w.forEach(function(w){ if (w.x1 < sx - H*0.2 && /[A-Za-z]{2,}/.test(w.t)) nameWs.push(w); }); });
+    var nrows = [];
+    nameWs.sort(function(a,b){ return a.cy-b.cy; }).forEach(function(w){
+      var r = nrows[nrows.length-1]; if (r && Math.abs(r.cy - w.cy) < H*0.55){ r.w.push(w); } else nrows.push({cy:w.cy, w:[w]}); });
+    nrows.forEach(function(r, ri){
+      var prev = nrows[ri-1], next = nrows[ri+1];
+      var a = prev ? (prev.cy + r.cy)/2 : r.cy - H*1.3, b = next ? (next.cy + r.cy)/2 : r.cy + H*1.3;
+      a = Math.max(a, r.cy - H*1.6); b = Math.min(b, r.cy + H*1.6);
+      var cols = [[],[],[],[],[]];
+      lines.forEach(function(l){ if (l.cy < a || l.cy > b) return; l.w.forEach(function(w){
+        var c = w.x0 < sx - H*0.3 ? 0 : w.x0 < ex - H*0.3 ? 1 : w.x0 < tx - H*0.3 ? 2 : w.x0 < tx + (ex - sx)*0.75 ? 3 : 4; cols[c].push(w); }); });
+      rowTexts.push(cols.map(function(c){ return c.sort(function(p,q){ return Math.abs(p.cy-q.cy) > H*0.6 ? p.cy-q.cy : p.x0-q.x0; }).map(function(w){ return w.t; }).join(' '); }).join('  '));
+    });
+  }
+  if (!rowTexts.length) rowTexts = lines.map(function(l){ return l.text; });
+  rowTexts.forEach(function(rt){
+    var m = rt.replace(/\s+/g,' ').match(rowRe); if (!m) return;
+    var ap1 = m[4], ap2 = m[7];
+    var sd = ymd(m[2]), ed = ymd(m[5]); ap1 = (ap1||'').replace('.','').toUpperCase(); ap2 = (ap2||'').replace('.','').toUpperCase();
+    var hrs = m[8].replace(',', '.');
+    if (!!ap1 === !!ap2){ var calc = (mins(ed,m[6],ap2) - mins(sd,m[3],ap1))/60;
+      if (calc >= 0 && (!/^\d+\.\d+$/.test(hrs) || Math.abs(parseFloat(hrs)-calc) > 0.05)){
+        var dg = hrs.replace(/\D/g,''), pick = '';
+        for (var di=1; di<dg.length; di++){ var cand = dg.slice(0,di)+'.'+dg.slice(di); if (Math.abs(parseFloat(cand)-calc) <= 0.05){ pick = String(parseFloat(cand)); break; } }   // "518" printed as 5.18
+        if (!pick && /^\d+$/.test(hrs) && Math.abs(parseFloat(hrs)-calc) <= 0.05) pick = hrs;
+        hrs = pick || (Math.round(calc*100)/100).toString(); } }
+    var name = m[1].replace(/^[^A-Za-z]+/,'').replace(/[^A-Za-z' .\-]/g,'').replace(/\s+/g,' ').trim();
+    R.timeRows.push([name, sd+' '+m[3].replace(/[.~]/,':')+(ap1?' '+ap1:''), ed+' '+m[6].replace(/[.~]/,':')+(ap2?' '+ap2:''), hrs, 'Service', /lab/i.test(m[9])?'Labor':'Travel']);
+  });
+  if (R.reportDate){                                              // a misread year (2026 for 2025): trust the report date's year
+    var rd = Date.parse(R.reportDate), fixY = function(v){ var d=v.slice(0,10), t=Date.parse(d);
+      if (isNaN(t) || Math.abs(t-rd) < 60*864e5) return v; var d2 = R.reportDate.slice(0,4)+d.slice(4), t2=Date.parse(d2);
+      return (!isNaN(t2) && Math.abs(t2-rd) < 60*864e5) ? d2+v.slice(10) : v; };
+    R.timeRows.forEach(function(r){ r[1]=fixY(r[1]); r[2]=fixY(r[2]); });
+  }
+  var labor = R.timeRows.filter(function(r){ return r[5]==='Labor'; });
+  var first = labor[0] || R.timeRows[0];
+  if (first){ R.date = first[1].slice(0,10); var ps = first[1].split(' '), pe = first[2].split(' '); R.start=(ps[1]||'')+(ps[2]?' '+ps[2]:''); R.end=(pe[1]||'')+(pe[2]?' '+pe[2]:''); R.hours=first[3]; }
+  else if (R.reportDate) R.date = R.reportDate;
+
+  /* ── sign-off ── */
+  if (fse){ R.engineer = tidyName(txt(wordsRightOf(fse, null))).replace(/[^A-Za-z' .\-]/g,'').replace(/\s+(This|is)\b.*$/,'').trim(); }
+  var cn = cnL;
+  var cnStop = null;
+  if (fse && cn && fse.li===cn.li){ var fl=lines[fse.li].w; cnStop = fse.x0;
+    if (fse.i>=2 && /^fouad$/i.test(fl[fse.i-1].t) && /^abdull?a/i.test(fl[fse.i-2].t)) cnStop = fl[fse.i-2].x0;
+    else if (fse.i>=1 && /^fouad$/i.test(fl[fse.i-1].t)) cnStop = fl[fse.i-1].x0; }
+  if (cn){ R.signoff = tidyName(txt(wordsRightOf(cn, cnStop))).replace(/[^A-Za-z' .\-]/g,'').replace(/\s*Abdulla\s*Fouad.*$/i,'').trim(); }
+  if (!R.engineer && first) R.engineer = first[0];
+  delete R._tableBottom;
+  return R;
+}
+
+/* Fill gaps in a from b (b is a second reading of the same report). */
+function afmsMergeReport(a, b){
+  var ca=a._c||{}, cb=b._c||{}, ba=a._b||{}, bb=b._b||{};
+  for (var k in b){ if (k==='_c' || k==='_b') continue; var v=a[k], w=b[k];
+    if (v==null || v==='' || (Array.isArray(v) && !v.length)){ a[k]=w; if (cb[k]!=null) ca[k]=cb[k]; if (bb[k]) ba[k]=bb[k]; }
+    else if (typeof v==='string' && typeof w==='string' && w && v!==w && cb[k]!=null && ca[k]!=null && cb[k] > ca[k]+3){ a[k]=w; ca[k]=cb[k]; if (bb[k]) ba[k]=bb[k]; }
+  }
+  a._c=ca; a._b=ba; return a;
+}
+/* lowest confidence among the fields that matter most (100 = sure) */
+function afmsWeakest(R){ var c=R._c||{}, m=100; ['wo','sn','afco','model','account','mobile','contact'].forEach(function(k){ if (!R[k]) m=0; else if (c[k]!=null) m=Math.min(m,c[k]); }); return m; }
+/* Final tidy-up: English-only text, sensible fallbacks, derived values. */
+function afmsFinishReport(R){
+  for (var k in R){
+    if (typeof R[k]==='string') R[k]=afmsLatin(R[k]);
+    else if (Array.isArray(R[k])) R[k]=R[k].map(function(r){ return Array.isArray(r)?r.map(afmsLatin):afmsLatin(r); });
+  }
+  var letters = function(s){ return ((s||'').match(/[A-Za-z]/g)||[]).length; };
+  ['account','location','contact','model','orderType','purpose','problem','work','closure','comments','engineer','signoff'].forEach(function(f){ if (R[f] && letters(R[f]) < 2) R[f]=''; });
+  if (R.contact && letters(R.contact) < 2) R.contact='';
+  if (!R.account && R.location) R.account = R.location;          // account name printed in Arabic only
+  /* AFCO ID is often "<serial>-<number>": use each to correct the other's look-alike characters */
+  if (R.afco && R.sn && R.afco.indexOf('-')>0){
+    var pre = R.afco.split('-')[0], LIKE = {S:'5',O:'0',I:'1',L:'1',B:'8',Z:'2',G:'6',Q:'0',D:'0'};
+    if (pre.length===R.sn.length && pre!==R.sn){
+      var a1=pre.split(''), b1=R.sn.split(''), ok=true;
+      for (var q=0;q<a1.length;q++){ if (a1[q]===b1[q]) continue;
+        var A=a1[q].toUpperCase(), B=b1[q].toUpperCase();
+        if (LIKE[A]===B){ a1[q]=B; } else if (LIKE[B]===A){ b1[q]=A; } else { ok=false; break; } }
+      if (ok){ R.sn=b1.join(''); R.afco=a1.join('')+R.afco.slice(pre.length); }
+    }
+  }
+  if (R.wo) R.wo = R.wo.replace(/\s/g,'').replace(/^W[O0Q]-?/i,'WO-').toUpperCase();
+  var iv = ((R.problem||'') + ' ' + (R.work||'') + ' ' + (R.orderType||'')).match(/(\d{1,2})\s*-?\s*months?\b/i);
+  R.interval = iv ? parseInt(iv[1],10) : 0;
+  var sw = (R.work||'').match(/\b(?:SW|S\/W|Software)(?:\s*(?:version|ver\.?|v))?\s*[:]?\s*v?([0-9][\w.\-]*)/i);
+  var rp = (R.work||'').match(/\bRP\s*[:]?\s*v?([0-9][\w.\-]*)/i);
+  R.sw = sw ? sw[1] + (rp ? ' / RP ' + rp[1] : '') : (rp ? 'RP ' + rp[1] : '');
+  if (R.date && R.interval){
+    var p = R.date.split('-').map(Number), dt = new Date(p[0], p[1]-1 + R.interval, p[2]);
+    R.next = dt.getFullYear() + '-' + ('0'+(dt.getMonth()+1)).slice(-2) + '-' + ('0'+dt.getDate()).slice(-2);
+  } else R.next = '';
+  R.partRows = R.partRows || []; R.timeRows = R.timeRows || [];
+  var unmark=function(v){ return typeof v==='string' ? v.replace(/~/g,'') : Array.isArray(v) ? v.map(unmark) : v; };
+  for (var k2 in R) R[k2]=unmark(R[k2]);
+  delete R._c; delete R._b;
+  R.parts = R.partRows.map(function(r){ return r[0]+' '+r[1]+(r[3]?' x'+r[3]:''); }).join('; ');
+  return R;
+}
+/* Re-read number values (WO, mobile, numeric serial / AFCO) from a close-up crop,
+   digits only, and let two matching readings decide. */
+async function afmsCheckDigits(R, canvas, w, makeCanvas, second){
+  var F={wo:'WO-0123456789', mobile:'+0123456789', sn:'-0123456789', afco:'-0123456789'};
+  var changed=false;
+  async function readCrop(b, scale, white){
+    var h=b.y1-b.y0, px=h*0.35, py=h*0.35;
+    var x0=Math.max(0,Math.floor(b.x0-px)), y0=Math.max(0,Math.floor(b.y0-py)), x1=Math.min(canvas.width,Math.ceil(b.x1+px)), y1=Math.min(canvas.height,Math.ceil(b.y1+py));
+    var cw=x1-x0, ch=y1-y0; if (cw<4 || ch<4) return '';
+    var cc=makeCanvas(Math.round(cw*scale)+40, Math.round(ch*scale)+40), g=cc.getContext('2d');
+    g.fillStyle='#fff'; g.fillRect(0,0,cc.width,cc.height); g.imageSmoothingQuality='high';
+    g.drawImage(canvas, x0, y0, cw, ch, 20, 20, Math.round(cw*scale), Math.round(ch*scale));
+    await w.setParameters({tessedit_pageseg_mode:'7', tessedit_char_whitelist:white});
+    var r=await w.recognize(cc.toBuffer ? cc.toBuffer('image/png') : cc);
+    return (r.data.text||'').replace(/\s/g,'');
+  }
+  try{
+    for (var f in F){
+      var b=R._b&&R._b[f], v=R[f]; if (!b || !v) continue;
+      if ((f==='sn'||f==='afco') && !/^[0-9\-]+$/.test(v)) continue;
+      var norm=function(t){ if (f==='wo'){ var m=t.match(/(\d{6,9})/); return m?'WO-'+m[1]:''; }
+        if (f==='mobile'){ var m2=t.match(/\+?\d{8,13}/); return m2?m2[0]:''; } return t.replace(/^-+|-+$/g,''); };
+      var a=norm(await readCrop(b, 2, F[f]));
+      if (a===v) continue;
+      var reads=[v, a, norm(await readCrop(b, 3, F[f]))];
+      if (second && second[f]) reads.push(second[f]);
+      var cnt={}, best=v, bc=0; reads.forEach(function(x){ if (x && Math.abs(x.length - v.length) <= 1){ cnt[x]=(cnt[x]||0)+1; if (cnt[x]>bc){ bc=cnt[x]; best=x; } } });
+      if (bc>=2 && best!==v){ R[f]=best; changed=true; }
+    }
+  } finally {
+    await w.setParameters({tessedit_pageseg_mode:'11', tessedit_char_whitelist:''});
+  }
+  return changed;
+}
+/* Backup reader for PDF text, line by line. */
 function afmsParseReport(lines){
   lines = lines.map(function(l){ return String(l||'').replace(/[\u200e\u200f]/g,'').replace(/[|—–]/g,' ').replace(/^[‘'`’_\s]+/,'').replace(/\s+/g,' ').trim(); }).filter(Boolean);
   var all = lines.join('\n');
@@ -11953,20 +12384,6 @@ function afmsParseReport(lines){
   }
   return R;
 }
-/* Clean a screenshot for OCR: grey → black/white (drops the tinted table-cell
-   backgrounds), then erase long straight runs (table rules) that break the
-   text-line detection. Works on RGBA pixel data in place. */
-function afmsPrepPixels(d, W, H, thr){
-  thr = thr || 165;
-  var n = W*H, ink = new Uint8Array(n), i, x, y;
-  for (i=0;i<n;i++){ var p=i*4; ink[i] = (0.299*d[p]+0.587*d[p+1]+0.114*d[p+2]) < thr ? 1 : 0; }
-  var L = Math.max(40, Math.round(W*0.055)), kill = new Uint8Array(n), s;
-  for (y=0;y<H;y++){ s=-1; for (x=0;x<=W;x++){ var on = x<W && ink[y*W+x];
-      if (on && s<0) s=x; else if (!on && s>=0){ if (x-s>=L) for (var k=s;k<x;k++) kill[y*W+k]=1; s=-1; } } }
-  for (x=0;x<W;x++){ s=-1; for (y=0;y<=H;y++){ var on2 = y<H && ink[y*W+x];
-      if (on2 && s<0) s=y; else if (!on2 && s>=0){ if (y-s>=L) for (var k2=s;k2<y;k2++) kill[k2*W+x]=1; s=-1; } } }
-  for (i=0;i<n;i++){ var v = (ink[i] && !kill[i]) ? 0 : 255, q=i*4; d[q]=d[q+1]=d[q+2]=v; d[q+3]=255; }
-}
 /* ── UI: an "Import service report" button beside every checklist's
    "Import my details" button (every device, every PPM / installation form),
    plus one on the Fillable Empty Service Report. Reads a PDF directly, or a
@@ -12011,8 +12428,50 @@ function afmsPrepPixels(d, W, H, thr){
   function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;'); }
 
   /* ── reading the file ── */
+  /* PDF text layer -> positioned words. Pieces of one word are glued back
+     together; a glyph the PDF has no letter for becomes "~" (checked later). */
+  async function pdfWords(doc){
+    var out=[], off=0;
+    for(var p=1;p<=Math.min(doc.numPages,2);p++){
+      var pg=await doc.getPage(p), vp=pg.getViewport({scale:3}), tc=await pg.getTextContent(), rows=[];
+      tc.items.forEach(function(it){
+        if(!it.str) return;
+        var tr=pdfjsLib.Util.transform(vp.transform, it.transform), fh=Math.hypot(tr[2],tr[3])||1, x=tr[4], yb=tr[5]+off;
+        var r=null; for(var i=0;i<rows.length;i++){ if(Math.abs(rows[i].yb-yb)<fh*0.3){ r=rows[i]; break; } }
+        if(!r){ r={yb:yb, fh:fh, it:[]}; rows.push(r); }
+        r.it.push({x:x, w:(it.width||0)*3, s:it.str, fh:fh});
+      });
+      rows.forEach(function(r){
+        r.it.sort(function(a,b){ return a.x-b.x; });
+        var cur=null;
+        function flush(){ if(cur && cur.t.trim()) out.push({t:cur.t, x0:cur.x0, x1:cur.x1, y0:r.yb-r.fh*0.8, y1:r.yb+r.fh*0.2}); cur=null; }
+        r.it.forEach(function(it){
+          var n=it.s.length||1, cw=it.w/n;
+          if(cur && it.x - cur.x1 > it.fh*0.22) flush();
+          for(var k=0;k<it.s.length;k++){
+            var ch=it.s[k]==='\u0000'?'~':it.s[k], cx=it.x+cw*k;
+            if(/\s/.test(ch)){ flush(); continue; }
+            if(!cur) cur={t:'', x0:cx, x1:cx};
+            cur.t+=ch; cur.x1=cx+cw;
+          }
+        });
+        flush();
+      });
+      off+=vp.height;
+    }
+    return out;
+  }
+  async function pdfPageCanvas(doc){
+    var pg=await doc.getPage(1), v1=pg.getViewport({scale:1}), sc=Math.min(4, 2200/v1.width), vp=pg.getViewport({scale:sc});
+    var p0=document.createElement('canvas'); p0.width=Math.round(vp.width); p0.height=Math.round(vp.height);
+    var g0=p0.getContext('2d'); g0.fillStyle='#fff'; g0.fillRect(0,0,p0.width,p0.height);
+    await pg.render({canvasContext:g0, viewport:vp}).promise;
+    var PAD=48, c=document.createElement('canvas'); c.width=p0.width+PAD*2; c.height=p0.height+PAD*2;
+    var g=c.getContext('2d'); g.fillStyle='#fff'; g.fillRect(0,0,c.width,c.height); g.drawImage(p0,PAD,PAD);
+    return c;
+  }
   async function pdfLines(buf){
-    var doc=await pdfjsLib.getDocument({data:buf}).promise, out=[];
+    var doc=buf.numPages?buf:await pdfjsLib.getDocument({data:buf}).promise, out=[];
     for(var p=1;p<=Math.min(doc.numPages,3);p++){
       var pg=await doc.getPage(p), tc=await pg.getTextContent(), rows=[];
       tc.items.forEach(function(it){ if(!it.str||!it.str.trim())return; var y=it.transform[5],x=it.transform[4];
@@ -12033,47 +12492,86 @@ function afmsPrepPixels(d, W, H, thr){
       s.onerror=function(){tessP=null;rej(new Error('Could not load the text reader (check internet)'));}; document.head.appendChild(s); });
     return tessP;
   }
-  // Scale every screenshot to about the same text size (phone screenshots have tiny print)
+  /* Screenshot -> canvas ready for reading: cropped to the white report page
+     (no dark viewer margins / status bar), straightened if it was photographed
+     at a slight angle, scaled to about the same text size every time (phone
+     screenshots have tiny print) and given a white border. */
   function imgToCanvas(file){
     return new Promise(function(res,rej){ var url=URL.createObjectURL(file), im=new Image();
       im.onload=function(){
-        var sc=Math.max(1,Math.min(4,2200/Math.max(im.width,1))); var c=document.createElement('canvas');
-        c.width=Math.round(im.width*sc); c.height=Math.round(im.height*sc);
-        var g=c.getContext('2d'); g.imageSmoothingQuality='high'; g.fillStyle='#fff'; g.fillRect(0,0,c.width,c.height); g.drawImage(im,0,0,c.width,c.height);
-        URL.revokeObjectURL(url); res(c); };
-      im.onerror=function(){URL.revokeObjectURL(url);rej(new Error('Could not open that image'));}; im.src=url; });
+        try{
+          var iw=im.naturalWidth||im.width, ih=im.naturalHeight||im.height;
+          var fs=Math.min(1, 1600/Math.max(iw,1)), f=document.createElement('canvas'); f.width=Math.max(1,Math.round(iw*fs)); f.height=Math.max(1,Math.round(ih*fs));
+          var fg=f.getContext('2d'); fg.drawImage(im,0,0,f.width,f.height);
+          var bx=afmsPageBox(fg.getImageData(0,0,f.width,f.height).data, f.width, f.height);
+          bx={x:bx.x/fs, y:bx.y/fs, w:bx.w/fs, h:bx.h/fs};
+          var ss=Math.min(1,700/bx.w), sm=document.createElement('canvas'); sm.width=Math.max(1,Math.round(bx.w*ss)); sm.height=Math.max(1,Math.round(bx.h*ss));
+          var sg=sm.getContext('2d'); sg.fillStyle='#fff'; sg.fillRect(0,0,sm.width,sm.height); sg.drawImage(im,bx.x,bx.y,bx.w,bx.h,0,0,sm.width,sm.height);
+          var ang=afmsSkewAngle(sg.getImageData(0,0,sm.width,sm.height).data, sm.width, sm.height);
+          var sc=Math.max(1,Math.min(4,2200/Math.max(bx.w,1))), PAD=Math.round(24*sc), c=document.createElement('canvas');
+          c.width=Math.round(bx.w*sc)+PAD*2; c.height=Math.round(bx.h*sc)+PAD*2;
+          var g=c.getContext('2d'); g.imageSmoothingQuality='high'; g.fillStyle='#fff'; g.fillRect(0,0,c.width,c.height);
+          g.save(); g.translate(c.width/2,c.height/2); g.rotate(-ang); g.translate(-c.width/2,-c.height/2);
+          g.drawImage(im,bx.x,bx.y,bx.w,bx.h,PAD,PAD,Math.round(bx.w*sc),Math.round(bx.h*sc)); g.restore();
+          URL.revokeObjectURL(url); res(c);
+        }catch(e){ URL.revokeObjectURL(url); rej(e); } };
+      im.onerror=function(){URL.revokeObjectURL(url);rej(new Error('Could not open that image (use PNG or JPG)'));}; im.src=url; });
   }
   var worker=null, progCb=null;
   async function getWorker(){
     await loadTess();
-    if(!worker) worker=await Tesseract.createWorker('eng',1,{logger:function(m){ if(m.status==='recognizing text'&&progCb) progCb(m.progress); }});
+    if(!worker){ worker=await Tesseract.createWorker('eng',1,{logger:function(m){ if(m.status==='recognizing text'&&progCb) progCb(m.progress); }});
+      await worker.setParameters({tessedit_pageseg_mode:'11', preserve_interword_spaces:'0'}); }   // sparse text: every label / value read on its own
     return worker;
   }
-  var KEYS=['wo','sn','account','model'];
-  async function imageReport(file, onStatus, onProg){
-    var w=await getWorker(), c=await imgToCanvas(file);
-    // pass 1: cleaned black/white copy (reads the shaded table cells)
+  async function ocrWords(w, canvas){
+    var r=await w.recognize(canvas, {}, {text:true, blocks:true}), out=[];
+    (r.data.blocks||[]).forEach(function(b){ (b.paragraphs||[]).forEach(function(p){ (p.lines||[]).forEach(function(l){ (l.words||[]).forEach(function(wd){
+      out.push({t:wd.text, x0:wd.bbox.x0, y0:wd.bbox.y0, x1:wd.bbox.x1, y1:wd.bbox.y1, c:wd.confidence}); }); }); }); });
+    return out;
+  }
+  /* screenshot (or a rendered PDF page) -> report. Pass 1 reads a cleaned
+     black/white copy; pass 2 (plain image) runs only if a key value is missing
+     or was read with low confidence, and the surer reading of each value wins. */
+  async function canvasReport(c, onStatus, onProg){
+    var w=await getWorker();
     var c2=document.createElement('canvas'); c2.width=c.width; c2.height=c.height;
     var g2=c2.getContext('2d'); g2.drawImage(c,0,0); var id=g2.getImageData(0,0,c2.width,c2.height);
     afmsPrepPixels(id.data,id.width,id.height); g2.putImageData(id,0,0);
     progCb=function(p){ onProg(p*0.5); };
-    var R=afmsParseReport(((await w.recognize(c2)).data.text||'').split('\n'));
-    // pass 2 (only if something important is missing): the plain upscaled image
-    if(KEYS.some(function(k){return !R[k];})){
-      onStatus('Reading screenshot… (second pass)'); progCb=function(p){ onProg(0.5+p*0.5); };
-      var R2=afmsParseReport(((await w.recognize(c)).data.text||'').split('\n'));
-      for(var k in R2){ var v=R[k]; if(!v||(Array.isArray(v)&&!v.length)) R[k]=R2[k]; }
+    var R=afmsParseWords(await ocrWords(w, c2)), R2=null;
+    if(afmsWeakest(R) < 88){
+      onStatus('Reading screenshot… (double-checking)'); progCb=function(p){ onProg(0.5+p*0.45); };
+      R2=afmsParseWords(await ocrWords(w, c)); afmsMergeReport(R, R2);
     }
-    progCb=null; onProg(1);
+    progCb=null; onStatus('Reading screenshot… (checking the numbers)');
+    try{ await afmsCheckDigits(R, c2, w, function(cw,ch){ var x=document.createElement('canvas'); x.width=cw; x.height=ch; return x; }, R2); }catch(e){}
+    onProg(1);
     return R;
+  }
+  async function imageReport(file, onStatus, onProg){
+    return canvasReport(await imgToCanvas(file), onStatus, onProg);
   }
   async function readFile(file, onStatus, onProg){
     var isPdf=/pdf/i.test(file.type)||/\.pdf$/i.test(file.name);
-    if(isPdf){ onStatus('Reading PDF…'); var lines=await pdfLines(await file.arrayBuffer());
-      if(lines.join('').replace(/\s/g,'').length>40) return afmsParseReport(lines);
-      throw new Error('This PDF has no text layer — upload a screenshot of it instead'); }
+    if(isPdf){ onStatus('Reading PDF…');
+      var doc=await pdfjsLib.getDocument({data:await file.arrayBuffer()}).promise;
+      var words=await pdfWords(doc), R=afmsParseWords(words);
+      var lines=await pdfLines(doc);
+      if(lines.length){ var old=afmsParseReport(lines); old.closure=old.comments; delete old.comments;
+        ['wo','sn','afco','model','location','contact','mobile','problem','work','closure','engineer','orderType','purpose','status'].forEach(function(k){ if(!R[k]&&old[k]) R[k]=old[k]; }); }
+      // letters the PDF can't give us ("~"), or key values missing: read the rendered page too
+      var bad=Object.keys(R).filter(function(k){ return k!=='_c' && JSON.stringify(R[k]||'').indexOf('~')>=0; });
+      if(bad.length || ['wo','sn','afco','model','account'].some(function(k){ return !R[k]; })){
+        onStatus('Reading PDF… (checking the page image)');
+        try{ var O=await canvasReport(await pdfPageCanvas(doc), onStatus, onProg);
+          bad.forEach(function(k){ var v=O[k]; if(v && (!Array.isArray(v) || v.length)) R[k]=v; });
+          afmsMergeReport(R, O);
+        }catch(e){ /* keep what the text layer gave */ }
+      }
+      return afmsFinishReport(R); }
     if(/^image\//i.test(file.type)||/\.(png|jpe?g|webp|heic|bmp|gif)$/i.test(file.name)){
-      onStatus('Reading screenshot… (first time takes a few seconds)'); return imageReport(file,onStatus,onProg); }
+      onStatus('Reading screenshot… (first time takes a few seconds)'); return afmsFinishReport(await imageReport(file,onStatus,onProg)); }
     throw new Error('Use a PDF or an image (screenshot / photo)');
   }
 
@@ -12095,7 +12593,7 @@ function afmsPrepPixels(d, W, H, thr){
     if(k==='model' || /model/.test(l)) return {v:R.model};
     if(/date/.test(k) || /^(maintdate|instdate)$/.test(k) || /date/.test(l)) return R.date?{v:R.date,date:1}:null;
     if(/^(engineer|engineer_name|eng_name|se_name|performed_by|technician|fse)$/.test(k) || /engineer|done\s*by|performed\s*by|technician/.test(l)) return {v:R.engineer};
-    if(/^(cust_name|customer_name|custname)$/.test(k) && hasCustSign) return {v:R.contact};
+    if(/^(cust_name|customer_name|custname)$/.test(k) && hasCustSign) return {v:R.signoff||R.contact};
     if(k==='person' || /person\s*in\s*charge|contact\s*person/.test(l)) return {v:R.contact};
     if(/^(tel|telephone|phone|mobile)$/.test(k)) return {v:R.mobile};
     if(/^(site|customer_site|custsite)$/.test(k)) return {v:R.location||R.account};
@@ -12104,7 +12602,7 @@ function afmsPrepPixels(d, W, H, thr){
     if(k==='region') return {v:R.region};
     if(/^(sw|software|sw_version|software_version)$/.test(k) || /software|s\/w|\bsw\b/.test(l)) return {v:R.sw};
     if(/^(notes|remarks|comments|observations)$/.test(k) || /notes|remark|observation/.test(l)){
-      var t=[R.work, R.parts?('Parts: '+R.parts):'', R.comments].filter(Boolean).join(' — '); return {v:t}; }
+      var t=[R.work, R.parts?('Parts: '+R.parts):'', R.closure, R.comments].filter(Boolean).join(' - '); return {v:t}; }
     return null;
   }
   function inputKey(inp){
@@ -12143,9 +12641,9 @@ function afmsPrepPixels(d, W, H, thr){
   var SRV=[['wo','Work Order No','wo'],['datetime','Date & Time','_dt'],['account','Account Name','account'],['location','Location','location'],
     ['contact','Contact','contact'],['mobile','Contact Mobile','mobile'],['afco','AFCO ID','afco'],['sn','SN','sn'],['otype','Order Type','orderType'],
     ['model','Model','model'],['status','Status','status'],['purpose','Purpose of Visit','purpose'],['problem','Problem Description','problem'],
-    ['performed','Work Performed','work'],['comments','Comments & Recommendation','comments'],['custname','Customer Name','contact'],['fse','FSE Name','engineer']];
+    ['performed','Work Performed','work'],['closure','Work Order Closure','closure'],['comments','Comments & Recommendation','comments'],['custname','Customer Name','_cust'],['fse','FSE Name','engineer']];
   function planSrv(R){
-    var plan=[]; SRV.forEach(function(s){ var v=s[2]==='_dt'?(R.date?ymdToDmy(R.date)+(R.start?'  '+R.start:''):''):R[s[2]];
+    var plan=[]; SRV.forEach(function(s){ var v=s[2]==='_dt'?(R.reportDate?ymdToDmy(R.reportDate)+(R.reportTime?'  '+R.reportTime:''):R.date?ymdToDmy(R.date)+(R.start?'  '+R.start:''):''):s[2]==='_cust'?(R.signoff||R.contact):R[s[2]];
       if(v) plan.push({key:s[0],label:s[1],value:v}); });
     if(R.partRows&&R.partRows.length) plan.push({key:'_parts',label:'Parts used',value:R.partRows.map(function(r){return r[0]+' · '+r[1]+' ×'+r[3];}).join('; '),rows:R.partRows});
     if(R.timeRows&&R.timeRows.length) plan.push({key:'_times',label:'Work time rows',value:R.timeRows.length+' row(s): '+R.timeRows.map(function(r){return r[5]+' '+r[3]+'h';}).join(', '),rows:R.timeRows});
@@ -12197,7 +12695,7 @@ function afmsPrepPixels(d, W, H, thr){
     if(!ctx) return;
     try{
       var R=await readFile(file,status,prog);
-      if(!R.wo && !R.sn && !R.account) throw new Error('Couldn\u2019t read the report details. Zoom in so the report fills the screen and screenshot again, or use the PDF');
+      if(!R.wo && !R.sn && !R.afco && !R.account) throw new Error('Couldn\u2019t read the report details. Zoom in so the report fills the screen and screenshot again, or use the PDF');
       previewView(R);
     }catch(err){ pickView('⚠ '+err.message); }
   }
@@ -12205,7 +12703,8 @@ function afmsPrepPixels(d, W, H, thr){
     var mism='';
     if(ctx.device && R.model){ var a=ctx.device.toLowerCase().replace(/[^a-z0-9]/g,''), m=R.model.toLowerCase().replace(/[^a-z0-9]/g,'');
       var a2=a.replace(/i$/,''), m2=m.replace(/[i0l1]$/,'');   // OCR often reads the trailing "i" (CL-1200i) as 0 / 1 / l
-      if(a && m && a.indexOf(m)<0 && m.indexOf(a)<0){
+      var lv=function(x,y){ var d=[],i,j; for(i=0;i<=x.length;i++)d[i]=[i]; for(j=0;j<=y.length;j++)d[0][j]=j; for(i=1;i<=x.length;i++)for(j=1;j<=y.length;j++)d[i][j]=Math.min(d[i-1][j]+1,d[i][j-1]+1,d[i-1][j-1]+(x[i-1]===y[j-1]?0:1)); return d[x.length][y.length]; };
+      if(a && m && a.indexOf(m)<0 && m.indexOf(a)<0 && lv(a,m) > 2){
         if(m.indexOf(a2)>=0 || a.indexOf(m2)>=0) R.model=ctx.device;   // same machine, misread letter → use the proper name
         else mism='<div class="ri-warn">This report is for <b>'+esc(R.model)+'</b>, but this checklist is for <b>'+esc(ctx.device)+'</b>. Check you picked the right report.</div>';
       } }
@@ -12225,7 +12724,8 @@ function afmsPrepPixels(d, W, H, thr){
     f.querySelector('[data-a=ok]').onclick=function(){
       var use=[]; plan.forEach(function(p,i){ var cb=b.querySelector('input[type=checkbox][data-i="'+i+'"]'); if(!cb||!cb.checked)return;
         var ti=b.querySelector('input[type=text][data-i="'+i+'"]');
-        if(ti){ var v=ti.value.trim(); if(p.isDate){ var d=v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/); v=d?d[3]+'-'+('0'+d[2]).slice(-2)+'-'+('0'+d[1]).slice(-2):v; } p.value=v; }
+        if(ti){ var v=afmsLatin(ti.value); if(p.isDate){ var d=v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/); v=d?d[3]+'-'+('0'+d[2]).slice(-2)+'-'+('0'+d[1]).slice(-2):v; } p.value=v; }
+        if(p.rows) p.rows=p.rows.map(function(r){ return r.map(afmsLatin); }); else p.value=afmsLatin(p.value);
         if(p.value) use.push(p); });
       var n=ctx.type==='srv'?applySrv(use):applyChecklist(ctx.container,use);
       close(); toast(n?('Filled '+n+' field'+(n===1?'':'s')+' from the service report'):'Nothing was filled');
