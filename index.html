@@ -5396,7 +5396,7 @@ function dgOpenModal(dev,idx){
   document.getElementById('mNote').textContent=DG_REG[dev].label+' ('+DG_REG[dev].model+') · '+DG_REG[dev].maker+' spare part';
   var _mi=document.getElementById('mImg'); if(p.image){_mi.src=p.image;_mi.style.display='block';}else{_mi.style.display='none';}
   document.getElementById('mSymp').innerHTML='<p class="no-symp">No specific symptoms documented for this part.</p>';
-  document.getElementById('mManual').innerHTML='<div class="manual-card"><div class="manual-icon">📖</div><div class="manual-info"><div class="manual-name">'+DG_REG[dev].label+' Service Manual</div><div class="manual-ref">Grifols · '+DG_REG[dev].model+' (March 2022)</div></div><button class="manual-btn" onclick="window.open(\''+DG_REG[dev].manual+'\',\'_blank\');closeModal()">Open Manual ↗</button></div>';
+  document.getElementById('mManual').innerHTML='<div class="manual-card"><div class="manual-icon">📖</div><div class="manual-info"><div class="manual-name">'+DG_REG[dev].label+' Service Manual</div><div class="manual-ref">'+(DG_REG[dev].added?DG_REG[dev].maker+' · '+DG_REG[dev].model:'Grifols · '+DG_REG[dev].model+' (March 2022)')+'</div></div><button class="manual-btn" onclick="window.open(\''+DG_REG[dev].manual+'\',\'_blank\');closeModal()">Open Manual ↗</button></div>';
   document.querySelectorAll('#view'+dev.toUpperCase()+' .pcard.active').forEach(function(r){r.classList.remove('active');});
   var row=document.getElementById(dev+'-row-'+idx); if(row)row.classList.add('active');
   document.getElementById('modal').classList.add('open'); document.body.style.overflow='hidden';
@@ -5716,6 +5716,7 @@ async function ppmDoBuildMindrayPdf(state, pdfB64, filenamePrefix) {
 function toggleChrome(btn){var v=btn.closest('.view');if(!v)return;var c=v.classList.toggle('chrome-collapsed');btn.innerHTML=c?'▾ Show menu':'▲ Hide menu';try{window.scrollTo(0,0);}catch(e){}}
 function toggleFilters(btn){var v=btn.closest('.view');if(!v)return;var c=v.classList.toggle('filters-collapsed');btn.innerHTML=c?'▤ Show filters':'▤ Hide filters';}
 function openDevice(device, fromPop) {
+  if (!document.getElementById('view' + device) && window.spAddDevWait) { window.spAddDevWait(device, fromPop); return; } /* adddevice */
   // 1) Show the workspace shell IMMEDIATELY so the first click always responds.
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   document.getElementById('view' + device).classList.add('active');
@@ -5755,6 +5756,7 @@ function openDevice(device, fromPop) {
     if (device === 'LUMINEX' && !STATE.luminex.inited){ STATE.luminex.inited=true; if(window.initLUMINEX) window.initLUMINEX(); }
     if (device === 'EZ2' && !STATE.ez2.inited){ STATE.ez2.inited=true; if(window.initEZ2) window.initEZ2(); }
     if (device === 'LXS' && !STATE.lxs.inited){ STATE.lxs.inited=true; if(window.initLXS) window.initLXS(); }
+    if (window.ADD_DEV && window.ADD_DEV[device] && window.spAddDevInit) window.spAddDevInit(device); /* adddevice */
     initScrollTopBtns();
   }));
 }
@@ -12777,5 +12779,6 @@ function afmsParseReport(lines){
 })();
 </script>
 
+<script src="adddevice.js" defer></script><!-- adddevice -->
 </body>
 </html>
