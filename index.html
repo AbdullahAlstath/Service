@@ -10353,13 +10353,61 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
                    'CL900_PPM_':{key:'cl900',label:'CL-900i'} };
 
   // ---------- smart filename ----------
-  function makeName(label, fields){
+  // <WO>_<SN or AFCO ID>_<date>_<device>_<PPM|Installation…>_Checklist.pdf  (empty parts left out)
+  function pickKey(f, exact, loose){
+    var ks=Object.keys(f||{}), i, k;
+    for(i=0;i<exact.length;i++){ if(norm(f[exact[i]]).trim()) return norm(f[exact[i]]).trim(); }
+    if(loose) for(i=0;i<ks.length;i++){ k=ks[i]; if(loose.test(k) && norm(f[k]).trim()) return norm(f[k]).trim(); }
+    return '';
+  }
+  function normDate(d){
+    d=norm(d).trim(); var m;
+    if((m=d.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})/))) return m[1]+'-'+('0'+m[2]).slice(-2)+'-'+('0'+m[3]).slice(-2);
+    if((m=d.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4})/))) return m[3]+'-'+('0'+m[2]).slice(-2)+'-'+('0'+m[1]).slice(-2);
+    return '';
+  }
+  // PPM / Installation / De-installation … from a checklist title or id
+  function formType(txt){
+    var t=norm(txt).toLowerCase();
+    if(/de-?inst|uninst/.test(t)) return 'De-installation';
+    if(/pre-?inst/.test(t)) return 'Pre-installation';
+    if(/operational\s*qual|(^|[^a-z])oq([^a-z]|$)/.test(t)) return 'Installation-OQ';
+    if(/installation\s*qual|(^|[^a-z])iq([^a-z]|$)/.test(t)) return 'Installation-IQ';
+    if(/inst|start-?up|initial/.test(t)) return 'Installation';
+    if(/ppm|maint|(^|[^a-z])pm([^a-z]|$)/.test(t)) return 'PPM';
+    return '';
+  }
+  function makeName(label, fields, extraDate, type){
     fields=fields||{};
-    var cust=(fields.customer_name||fields.customer||'').trim();
-    var d=(fields.date||'').trim(); if(!/^\d{4}-\d{2}-\d{2}$/.test(d)) d=today();
-    var parts=[]; if(cust) parts.push(slug(cust)); parts.push(slug(label)||'Device'); parts.push('PPM'); parts.push(d);
+    var wo=pickKey(fields,['report_no','wo_number','work_order','wo','service_order','order','service'],/work_?order|(^|_)wo(_|$)/i);
+    // combined boxes ("AFCO ID/SN", "Serial No/AFCO ID") hold "A / B": keep just one number
+    var id=pickKey(fields,['serial','serial_no','sn','serialno'],/^(?!.*afco).*(serial|(^|_)s_?n(_|$))/i).split(/\s*\/\s*/)[0]
+        || pickKey(fields,['afco_id_sn'],null).split(/\s*\/\s*/).pop()
+        || pickKey(fields,['afco','afco_id'],/afco/i);
+    var d=normDate(pickKey(fields,['date','service_date','ppm_date','pm_date','maintdate','maint_date','install_date','instdate','signoff_date'],/date/i)) || normDate(extraDate) || today();
+    var parts=[]; if(wo) parts.push(slug(wo)); if(id) parts.push(slug(id)); parts.push(d); parts.push(slug(label)||'Device'); if(type) parts.push(type); parts.push('Checklist');
     return parts.filter(Boolean).join('_')+'.pdf';
   }
+  window.afmsChecklistName=makeName;
+  var DEVNAME={lxl:'LIAISON XL',wadiana:'WADiana',eflexis:'Erytra Eflexis',erytra:'Erytra',bc760:'BC-760',bc6800:'BC-6800Plus',
+    etimax:'ETI-MAX 3000',bioflash:'BIO-FLASH',cl1200:'CL-1200i',cl900:'CL-900i',panther:'Panther',amicore:'AmiCORE'};
+  // turn whatever a generator passes ('ETIMAX_INST_', 'BC700_PPM_', 'wadiana'…) into a device name
+  function devLabel(a){
+    var raw=norm(a), id=raw.replace(/_+$/,'').toLowerCase(), dev=id.split('_')[0];
+    try{ if(typeof CHK_REG!=='undefined' && CHK_REG[id] && CHK_REG[id].device) return CHK_REG[id].device; }catch(e){}
+    try{ if(typeof QUAL_REG!=='undefined' && QUAL_REG[id] && DEVNAME[dev]) return DEVNAME[dev]; }catch(e){}
+    if(DEVNAME[dev]) return DEVNAME[dev];
+    try{ if(typeof DG_REG!=='undefined' && DG_REG[dev] && DG_REG[dev].label) return DG_REG[dev].label; }catch(e){}
+    return raw.replace(/_(PPM|INST|DEINST|MAINT|IQ|OQ)?_*$/i,'') || 'Device';
+  }
+  window.afmsDevLabel=devLabel;
+  function typeOf(a){
+    var id=norm(a).replace(/_+$/,'').toLowerCase(), title='';
+    try{ if(typeof CHK_REG!=='undefined' && CHK_REG[id]) title=CHK_REG[id].title||''; }catch(e){}
+    try{ if(!title && typeof QUAL_REG!=='undefined' && QUAL_REG[id]) title=QUAL_REG[id].title||''; }catch(e){}
+    return formType(title+' '+id.replace(/_/g,' '));
+  }
+  window.afmsFormType=typeOf;
 
   // ---------- report history ----------
   function loadHist(){ try{var s=localStorage.getItem('afms_report_history');var a=s?JSON.parse(s):[];return Array.isArray(a)?a:[];}catch(e){return [];} }
@@ -10378,10 +10426,10 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
   // Called from every generator's download line. Returns the filename.
   window.afmsReport=function(a,b,c){
     var key,label,state;
-    if(c===undefined){ var m=PREFIX2DEV[a]||{key:'device',label:a}; key=m.key; label=m.label; state=b; }
-    else { key=a; label=b; state=c; }
+    if(c===undefined){ var m=PREFIX2DEV[a]||{key:norm(a).replace(/_+$/,'').toLowerCase().split('_')[0]||'device',label:devLabel(a)}; key=m.key; label=m.label; state=b; var type=typeOf(a)||'PPM'; }
+    else { key=a; label=DEVNAME[norm(a).toLowerCase()]||b; state=c; var type='PPM'; }   // lxl / wadiana / eflexis / panther / amicore generators are all PPM
     var f=(state&&state.fields)||{};
-    var name=makeName(label,f);
+    var name=makeName(label,f,state&&state.date,type);
     record(key,label,state,name);
     return name;
   };
@@ -11085,7 +11133,7 @@ window.pantherPpmGenerate=async function(){
      }); }
    }
    var bytes=await doc.save();var blob=new Blob([bytes],{type:'application/pdf'});var url=URL.createObjectURL(blob);
-   var a=document.createElement('a');var fn='Panther_PM_'+String(fields.wo||fields.serial||'report').replace(/[^A-Za-z0-9_-]+/g,'_')+'.pdf';
+   var a=document.createElement('a');var fn=(typeof afmsReport==='function')?afmsReport('panther','Panther',{fields:fields}):'Panther_Checklist.pdf';
    a.href=url;a.download=fn;document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(url);},4000);
  }catch(err){alert('Could not generate report: '+(err&&err.message||err));}
  finally{if(btn){btn.disabled=false;btn.textContent=t0;}}
@@ -11192,7 +11240,7 @@ window.amiPpmGenerate=async function(){
    y-=10;txt('Comments: ______________________________________________________________',40,y,9,F);y-=30;
    txt('Signature: '+(fields.fse||'____________________'),40,y,10,F);txt('Date: '+(fields.date||'____________'),360,y,10,F);
    var bytes=await doc.save();var blob=new Blob([bytes],{type:'application/pdf'});var url=URL.createObjectURL(blob);
-   var a=document.createElement('a');a.href=url;a.download='AmiCORE_PM_'+String(fields.service||fields.sn||'report').replace(/[^A-Za-z0-9_-]+/g,'_')+'.pdf';document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(url);},4000);
+   var a=document.createElement('a');a.href=url;a.download=(typeof afmsReport==='function')?afmsReport('amicore','AmiCORE',{fields:fields}):'AmiCORE_Checklist.pdf';document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(url);},4000);
  }catch(err){alert('Could not generate report: '+(err&&err.message||err));}
  finally{if(btn){btn.disabled=false;btn.textContent=t0;}}
 };
@@ -11809,7 +11857,7 @@ async function qualGenerate(id){
     R.dates.forEach(function(g){ txt(g.p,g.x,g.y,st.date,reg,8); });
     R.sigs.forEach(function(g,gi){ txt(g.p,g.x,g.y,st.sig[gi],reg,9); });
     var out=await doc.save(); var blob=new Blob([out],{type:'application/pdf'}); var url=URL.createObjectURL(blob);
-    var fn=R.name.toUpperCase()+(st.date?'_'+st.date.replace(/[^0-9]/g,''):'')+'.pdf';
+    var fn=(typeof afmsChecklistName==='function')?afmsChecklistName((R.device||(typeof afmsDevLabel==='function'?afmsDevLabel(R.name):R.name)),st.fields,st.date,(typeof afmsFormType==='function'?afmsFormType(R.name):'')):(R.name.toUpperCase()+'.pdf');
     var a=document.createElement('a'); a.href=url; a.download=fn; document.body.appendChild(a); a.click(); a.remove();
     setTimeout(function(){URL.revokeObjectURL(url);},3000);
     if(typeof afmsToast==='function') afmsToast('Generated '+fn);
