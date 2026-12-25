@@ -906,6 +906,20 @@ function adminButton(){
   if (!b){ b=document.createElement('button'); b.id='spAddDevBtn'; b.className='hg-tog'; b.textContent='＋ Add device'; b.onclick=function(){ window.spAddDeviceOpen(); }; bar.appendChild(b); }
 }
 function hashOpen(){ if (location.hash==='#add-device') window.spAddDeviceOpen(); }
-function boot(){ loadList(); hashOpen(); window.addEventListener('hashchange', hashOpen); }
+/* hidden unlock: press and hold the AFMS logo on the home page for 1 second
+   (or tap it 5 times quickly) to enter the GitHub key / open the wizard */
+function unlockHook(){
+  var logo=document.querySelector('#viewHome .home-logo'); if (!logo || logo.dataset.unlock) return;
+  logo.dataset.unlock='1'; logo.setAttribute('draggable','false');
+  logo.style.webkitTouchCallout='none'; logo.style.userSelect='none'; logo.style.webkitUserSelect='none';
+  var t=null, taps=0, tapT=null, fired=false;
+  function open(){ fired=true; try{ if (navigator.vibrate) navigator.vibrate(30); }catch(e){} window.spAddDeviceOpen(); }
+  function down(e){ fired=false; clearTimeout(t); t=setTimeout(open,1000); }
+  function up(){ clearTimeout(t); if (fired) return; taps++; clearTimeout(tapT); tapT=setTimeout(function(){ taps=0; },1500); if (taps>=5){ taps=0; open(); } }
+  logo.addEventListener('pointerdown',down); logo.addEventListener('pointerup',up);
+  logo.addEventListener('pointerleave',function(){ clearTimeout(t); }); logo.addEventListener('pointercancel',function(){ clearTimeout(t); });
+  logo.addEventListener('contextmenu',function(e){ e.preventDefault(); });
+}
+function boot(){ loadList(); hashOpen(); unlockHook(); window.addEventListener('hashchange', hashOpen); }
 if (document.readyState==='loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
