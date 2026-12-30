@@ -13185,7 +13185,7 @@ function build(){
 }
 function move(d){ var r=qa('.s5-fr',list); if(!r.length) return; sel=(sel+d+r.length)%r.length; r.forEach(function(x,i){ x.classList.toggle('sel',i===sel); }); r[sel].scrollIntoView({block:'nearest'}); }
 function devRow(d,i){ return '<div class="s5-fr" data-i="'+i+'"><button class="s5-fm">'+(d.img?'<img src="'+esc(d.img)+'" alt="" loading="lazy">':'<i>'+ico('parts')+'</i>')+'<span><b>'+esc(d.name)+'</b><small>'+esc(d.maker+', '+d.sub)+'</small></span></button><span class="s5-fd"><button data-act="manual">Manuals</button><button data-act="ppm">Checklists</button></span></div>'; }
-var TOOLS=[['Order cart','cart parts order request',function(){openCart();}],['Service report','fillable empty service report work order',function(){srvOpen();}],['Report history','past reports download again',function(){afmsShowHistory();}],['Identify part from a photo','camera picture',function(){location.href='identify.html';}],['Lab modules reference','how modules work',function(){openModules();}],['Alostaz PDF Editor','pdf edit sign stamp merge',function(){location.href='alostaz-pdf-editor.html';}],['Esco certification','cabinet certificate calibration',function(){location.href='esco-certification.html';}],['My details','engineer name email',function(){afmsShowDetails();}],['Offline','download save device no signal',function(){offline();}],['Backup and restore','export import move phone',function(){backup();}]];
+var TOOLS=[['Order cart','cart parts order request',function(){openCart();}],['Service report','fillable empty service report work order',function(){srvOpen();}],['General installation checklist','general installation checklist any device CSS-FRM-23 shock indicator DN',function(){gicOpen();}],['Report history','past reports download again',function(){afmsShowHistory();}],['Identify part from a photo','camera picture',function(){location.href='identify.html';}],['Lab modules reference','how modules work',function(){openModules();}],['Alostaz PDF Editor','pdf edit sign stamp merge',function(){location.href='alostaz-pdf-editor.html';}],['Esco certification','cabinet certificate calibration',function(){location.href='esco-certification.html';}],['My details','engineer name email',function(){afmsShowDetails();}],['Offline','download save device no signal',function(){offline();}],['Backup and restore','export import move phone',function(){backup();}]];
 function draw(keep){
   var q=inp.value.trim(), D=devices(), html='', n=0; shown=[]; if(!keep) sel=0; ov.querySelector('.s5-ff').innerHTML='';
   if(!q){
@@ -13306,5 +13306,131 @@ drawResume(); checkReady(); drawDock();
 })();
 </script>
 <script src="adddevice.js" defer></script><!-- adddevice -->
+<!-- ════ General Installation Checklist (CSS-FRM-23) — any device. Fill or import an AFMS service report, then generate the PDF. Remove this block to undo. ════ -->
+<style id="gicStyle">
+#gicModal .gic-rows{display:flex;flex-direction:column;gap:8px;margin-top:6px}
+#gicModal .gic-row{border:1px solid rgba(120,140,170,.3);border-radius:11px;padding:10px 12px;display:grid;grid-template-columns:28px 1fr auto;gap:8px 10px;align-items:center}
+#gicModal .gic-n{font-weight:800;opacity:.55;text-align:center}
+#gicModal .gic-q{font-size:14px;line-height:1.35}
+#gicModal .gic-yn{display:flex;gap:6px}
+#gicModal .gic-yn button{font:inherit;font-weight:800;font-size:13px;min-width:56px;min-height:38px;border-radius:9px;border:1.5px solid rgba(120,140,170,.45);background:transparent;color:inherit;cursor:pointer}
+#gicModal .gic-yn button.on.y{background:#1f9d55;border-color:#1f9d55;color:#fff}
+#gicModal .gic-yn button.on.n{background:#d23b3b;border-color:#d23b3b;color:#fff}
+#gicModal .gic-rem{grid-column:2/-1;font:inherit;font-size:13px;padding:8px 10px;border:1px solid rgba(120,140,170,.4);border-radius:9px;background:var(--input-bg,rgba(120,140,170,.06));color:inherit;width:100%;box-sizing:border-box}
+#gicModal .gic-bar{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+#gicModal .gic-bar button{font:inherit;font-size:13px;font-weight:700;padding:8px 12px;border-radius:9px;border:1px dashed rgba(10,88,168,.5);background:rgba(10,88,168,.08);color:var(--acc,#0a58a8);cursor:pointer}
+#gicModal .ppm-field-input{font:inherit;font-size:14px;padding:9px 11px;border:1px solid rgba(120,140,170,.4);border-radius:9px;background:var(--input-bg,rgba(120,140,170,.06));color:inherit;width:100%;box-sizing:border-box}
+@media(max-width:640px){#gicModal .gic-row{grid-template-columns:24px 1fr}#gicModal .gic-yn{grid-column:2}}
+</style>
+<div class="srv-modal" id="gicModal">
+ <div class="srv-sheet">
+  <div class="srv-head"><div><h2>General Installation Checklist</h2><div class="sub">CSS-FRM-23 · Rev 0 — any device</div></div><button class="srv-x" onclick="gicClose()" aria-label="Close">✕</button></div>
+  <div class="srv-body" id="gicBody"></div>
+  <div class="srv-foot"><button class="srv-btn sec" onclick="gicReset()">Clear form</button><button class="srv-btn gen" onclick="gicGenerate()">⬇ Generate Checklist PDF</button></div>
+ </div>
+</div>
+<script id="gicScript">
+(function(){
+  'use strict';
+  var TPL='manuals/general_installation_checklist.pdf?v=1', KEY='gic_state';
+  var FIELDS=[['fse','FSE Name'],['region','Region'],['date','Date'],['wo','WO No.'],['sn','SN#'],['dn','DN#'],['family','Product Family'],['model','Model']];
+  var QS=['The shock indicator is in good condition ?',"The SN# on the box matches the DN's SN# ?",'The SN# on the box matches the SN# sticker on instrument chasis ?',
+    "The SN# in the DN matches the WO's SN# ?",'The machine is in good condition ?','The accessories (UPS, Printer..elc) are available and in good condition ?',
+    'AFCO ID sticker applied?','PPM sticker applied (If applicable) ?','Is the installation completed on the first visit ?'];
+  /* where each value sits on the template (PDF points, origin bottom-left, page 792 x 612) */
+  var POS={fse:[84,484.4,230],region:[383,484.4,96],date:[570,484.4,190],wo:[84,469.9,230],sn:[383,469.9,96],dn:[570,469.9,190],family:[84,454.2,230],model:[383,454.2,96]};
+  var ROW_TOP=[178.5,191.6,204.6,217.7,230.7,243.8,256.8,269.8,282.9], ROW_H=13.05, YES_X=348.2, NO_X=431, REM_X=570, REM_W=190;
+  var FAMILY=[[/dg[\s-]*spin|dg[\s-]*therm|dg[\s-]*reader|wadiana|erytra|eflexis|bio-?flash|grifols/i,'GRIFOLS'],[/\b(cl|bc|bs|bc6800|bc760)[\s-]*\d|mindray/i,'MINDRAY'],
+    [/liaison|lxl|eti[\s-]*max|diasorin/i,'DIASORIN'],[/panther|hologic/i,'HOLOGIC'],[/qiastat|qiagen/i,'QIAGEN'],[/esco|airstream|labculture|streamline|frontier/i,'ESCO'],
+    [/urised|labumat|77\s*elektronika/i,'77 ELEKTRONIKA'],[/compodock|amicore/i,'COMPODOCK']];
+
+  function load(){ try{ var s=JSON.parse(localStorage.getItem(KEY)||'null'); if(s&&s.f) return s; }catch(e){} return {f:{},a:{},r:{}}; }
+  var S=load();
+  function save(){ try{ localStorage.setItem(KEY,JSON.stringify(S)); }catch(e){} }
+  function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];}); }
+  function eng(){ try{ return JSON.parse(localStorage.getItem('afms_engineer')||'null'); }catch(e){ return null; } }
+  function toast2(m){ if(typeof toast==='function') toast(m); }
+
+  function build(){
+    var b=document.getElementById('gicBody'), h='<div class="gic-form">';
+    h+='<button class="ppm-import-row" type="button" onclick="gicMyDetails()">👤 Import my details</button>';
+    h+='<div class="srv-sec">Installation details</div><div class="srv-grid">';
+    FIELDS.forEach(function(f){ var v=S.f[f[0]]||''; var ty=f[0]==='date'?'date':'text';
+      h+='<div class="srv-f"><label>'+f[1]+'</label><input class="ppm-field-input" id="gic_'+f[0]+'" type="'+ty+'" value="'+esc(v)+'" placeholder="'+esc(f[1])+'" oninput="gicSetField(\''+f[0]+'\',this.value)" onchange="gicSetField(\''+f[0]+'\',this.value)"></div>'; });
+    h+='</div><div class="srv-sec">Check details</div><div class="gic-bar"><button type="button" onclick="gicAll(\'y\')">✓ All YES</button><button type="button" onclick="gicAll(\'\')">Clear answers</button></div><div class="gic-rows">';
+    QS.forEach(function(q,i){ var a=S.a[i]||'';
+      h+='<div class="gic-row"><div class="gic-n">'+(i+1)+'</div><div class="gic-q">'+esc(q)+'</div><div class="gic-yn">'+
+        '<button type="button" class="y'+(a==='y'?' on':'')+'" onclick="gicAns('+i+',\'y\')" aria-pressed="'+(a==='y')+'">YES</button>'+
+        '<button type="button" class="n'+(a==='n'?' on':'')+'" onclick="gicAns('+i+',\'n\')" aria-pressed="'+(a==='n')+'">NO</button></div>'+
+        '<input class="gic-rem" placeholder="Remarks" value="'+esc(S.r[i]||'')+'" oninput="gicRem('+i+',this.value)"></div>'; });
+    h+='</div></div>';
+    b.innerHTML=h;
+  }
+  window.gicSetField=function(k,v){ S.f[k]=v; if(k==='model') autoFamily(); save(); };
+  function autoFamily(){ var el=document.getElementById('gic_family'); if(!el||(S.f.family||'').trim()) return;
+    var m=S.f.model||''; for(var i=0;i<FAMILY.length;i++) if(FAMILY[i][0].test(m)){ el.value=S.f.family=FAMILY[i][1]; break; } }
+  window.gicAns=function(i,v){ S.a[i]=(S.a[i]===v)?'':v; save();
+    var row=document.querySelectorAll('#gicModal .gic-row')[i]; if(!row) return;
+    [].forEach.call(row.querySelectorAll('.gic-yn button'),function(btn){ var on=btn.classList.contains(S.a[i]||'-'); btn.classList.toggle('on',on); btn.setAttribute('aria-pressed',on); }); };
+  window.gicAll=function(v){ for(var i=0;i<QS.length;i++) S.a[i]=v; save(); build(); };
+  window.gicRem=function(i,v){ S.r[i]=v; save(); };
+  window.gicMyDetails=function(){ var e=eng(); if(!e||!e.name){ toast2('First set your info in  ☰ → My details'); return; }
+    var el=document.getElementById('gic_fse'); el.value=e.name; gicSetField('fse',e.name); toast2('Imported your details'); };
+  window.gicOpen=function(){ var m=document.getElementById('afmsMenu'); if(m) m.style.display='none';
+    build(); document.getElementById('gicModal').classList.add('open'); document.getElementById('gicBody').scrollTop=0; };
+  window.gicClose=function(){ document.getElementById('gicModal').classList.remove('open'); };
+  window.gicReset=function(){ if(!confirm('Clear every field and answer on this checklist?')) return; S={f:{},a:{},r:{}}; save(); build(); };
+
+  function ensurePdfLib(){ if(window.PDFLib) return Promise.resolve();
+    return new Promise(function(ok,no){ var s=document.createElement('script'); s.src='https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js'; s.onload=ok; s.onerror=function(){no(new Error('Could not load the PDF library'));}; document.head.appendChild(s); }); }
+  function latin(s){ s=String(s||'').replace(/[\u2018\u2019]/g,"'").replace(/[\u201c\u201d]/g,'"').replace(/[\u2013\u2014]/g,'-');
+    return (typeof afmsLatin==='function')?afmsLatin(s):s.replace(/[^\x20-\x7e\xa0-\xff]/g,''); }
+  function fit(font,t,size,w,min){ while(size>min && font.widthOfTextAtSize(t,size)>w) size-=0.25;
+    while(t.length>1 && font.widthOfTextAtSize(t,size)>w) t=t.slice(0,-1); return [t,size]; }
+  function dmy(v){ var m=String(v||'').match(/^(\d{4})-(\d{2})-(\d{2})$/); return m?m[3]+'/'+m[2]+'/'+m[1]:v; }
+  function tick(pg,cx,yb,rgb){ var c=rgb(0.05,0.45,0.2);
+    pg.drawLine({start:{x:cx-4.2,y:yb+3.6},end:{x:cx-1.2,y:yb+0.6},thickness:1.6,color:c});
+    pg.drawLine({start:{x:cx-1.2,y:yb+0.6},end:{x:cx+5,y:yb+8.2},thickness:1.6,color:c}); }
+
+  window.gicGenerate=async function(){
+    // pick up anything typed but not yet saved
+    FIELDS.forEach(function(f){ var el=document.getElementById('gic_'+f[0]); if(el) S.f[f[0]]=el.value; }); save();
+    try{
+      await ensurePdfLib();
+      var bytes=await (await fetch(TPL)).arrayBuffer();
+      var L=PDFLib, doc=await L.PDFDocument.load(bytes), pg=doc.getPages()[0], H=pg.getHeight();
+      var font=await doc.embedFont(L.StandardFonts.Helvetica), bold=await doc.embedFont(L.StandardFonts.HelveticaBold), ink=L.rgb(0.05,0.12,0.35);
+      Object.keys(POS).forEach(function(k){ var v=latin(k==='date'?dmy(S.f[k]):S.f[k]).trim(); if(!v) return; var p=POS[k], r=fit(font,v,9.5,p[2],6.5);
+        pg.drawText(r[0],{x:p[0],y:p[1],size:r[1],font:font,color:ink}); });
+      QS.forEach(function(q,i){ var top=ROW_TOP[i], yb=H-top-ROW_H+3.6, a=S.a[i];
+        if(a==='y') tick(pg,YES_X,yb,L.rgb);
+        if(a==='n') pg.drawText('NO',{x:NO_X-6.5,y:yb+0.6,size:9,font:bold,color:L.rgb(0.75,0.12,0.12)});
+        var rm=latin(S.r[i]).trim(); if(rm){ var r=fit(font,rm,8.5,REM_W,5.5); pg.drawText(r[0],{x:REM_X,y:yb+0.6,size:r[1],font:font,color:ink}); } });
+      doc.setTitle('General Installation Checklist'+(S.f.wo?' '+S.f.wo:''));
+      var out=await doc.save(), blob=new Blob([out],{type:'application/pdf'}), url=URL.createObjectURL(blob);
+      var dev=(S.f.model||'').trim()||'General';
+      var name=(typeof afmsChecklistName==='function')?afmsChecklistName(dev,{wo:S.f.wo,serial:S.f.sn,date:S.f.date},S.f.date,'Installation'):'General_Installation_Checklist.pdf';
+      name=name.replace(/_Checklist\.pdf$/,'_General_Checklist.pdf');
+      var a=document.createElement('a'); a.href=url; a.download=name; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function(){ URL.revokeObjectURL(url); },60000);
+      toast2('Checklist PDF ready: '+name);
+    }catch(e){ console.error(e); alert('Could not make the PDF: '+(e&&e.message||e)); }
+  };
+
+  /* home tool button + search entry */
+  function addHome(){
+    var nav=document.querySelector('.s5-tools'); if(nav && !document.getElementById('gicHomeBtn')){
+      var b=document.createElement('button'); b.id='gicHomeBtn'; b.type='button'; b.onclick=window.gicOpen;
+      b.innerHTML='<span class="s5-tic"><svg class="s5i"><use href="#s5-check"/></svg></span>General installation checklist';
+      var after=nav.querySelector('button[onclick="srvOpen()"]'); if(after&&after.nextSibling) nav.insertBefore(b,after.nextSibling); else nav.appendChild(b); }
+    var menu=document.getElementById('afmsMenu'); if(menu && !menu.querySelector('[data-gic]')){
+      var m=document.createElement('button'); m.setAttribute('data-gic','1'); m.textContent='✅ General Installation Checklist';
+      m.addEventListener('click',function(e){ e.stopPropagation(); window.gicOpen(); }); menu.appendChild(m); }
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',addHome); else addHome();
+  setTimeout(addHome,1500);
+})();
+</script>
+
 </body>
 </html>
